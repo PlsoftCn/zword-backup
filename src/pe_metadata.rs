@@ -905,6 +905,18 @@ mod delay_tests {
     }
 
     #[test]
+    fn a_descriptor_table_size_without_its_null_descriptor_still_ends_there() -> Result<()> {
+        let mut bytes = mixed_import_fixture();
+        put32(&mut bytes, 0x98 + 112 + 8 + 4, 20);
+        pages(&bytes, "index-short-size", |path| {
+            let index =
+                read_import_index(File::open(path)?.into())?.context("missing import index")?;
+            assert_eq!(index.len(), 3);
+            Ok(())
+        })
+    }
+
+    #[test]
     fn import_index_fails_closed_for_overlapping_slots_or_partial_tables() -> Result<()> {
         for (iat, suffix) in [(0x10a0, "index-duplicate"), (0x10a4, "index-overlap")] {
             let mut bytes = mixed_import_fixture();
@@ -1161,12 +1173,15 @@ fn scan_ordinary_import_rows(
         return Ok(());
     }
     let start = pe.map(dir.rva, u64::from(dir.size))?;
+    // The loader reads descriptors up to the null one, also past a Size
+    // that leaves it out (an import table rebuilt in a dumped image).
+    let (_, available) = pe.mapped(dir.rva).unwrap();
     let ordinal_flag = 1_u64 << (pe.thunk_size * 8 - 1);
     let step = u64::from(pe.thunk_size);
     let mut cursor = 0;
     let mut work = 0;
     let mut skipped_bound_iat = false;
-    for index in 0..u64::from(dir.size / 20) {
+    for index in 0..available / 20 {
         work += 1;
         if work > max_work {
             page.partial("import lookup scan limit reached");
