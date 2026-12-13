@@ -119,6 +119,10 @@ impl I386Kind {
 pub enum I386Basis {
     /// The callee's returns, read from its code (observed).
     CalleeCode,
+    /// The `N` of the callee's `ret N`, where a call inside it whose
+    /// effect is not known hides the stack pointer at the return (inferred:
+    /// a callee that returns to its caller finds the return address there).
+    CalleeReturns,
     /// The `@N` of the import's decorated name (observed).
     Decoration,
     /// The import's declared prototype (inferred from the database).
@@ -141,6 +145,7 @@ impl I386Basis {
     pub const fn name(self) -> &'static str {
         match self {
             Self::CalleeCode => "callee ret",
+            Self::CalleeReturns => "callee ret, depth unproven",
             Self::Decoration => "decorated name",
             Self::ImportPrototype => "import prototype",
             Self::CallerCleanup => "caller cleanup",
@@ -199,6 +204,10 @@ pub(crate) struct CalleeStack {
     /// The address is the load configuration's guard check slot (the
     /// entry is a slot, not a callee).
     pub guard: bool,
+    /// [`Self::pops`] is the `N` of returns at which the stack pointer
+    /// was lost to a call whose effect is not known (inferred,
+    /// [`I386Basis::CalleeReturns`]).
+    pub unproven: bool,
 }
 
 impl Default for CalleeStack {
@@ -214,6 +223,7 @@ impl Default for CalleeStack {
             probe: false,
             straight: None,
             guard: false,
+            unproven: false,
         }
     }
 }
@@ -314,6 +324,9 @@ impl CalleeStack {
         if self.escapes {
             words.push("escapes".to_owned());
         }
+        if self.unproven {
+            words.push("unproven".to_owned());
+        }
         if let Some(code) = &self.straight {
             words.push(format!(
                 "code={}",
@@ -334,6 +347,7 @@ impl CalleeStack {
                 "ecx" => summary.ecx = true,
                 "edx" => summary.edx = true,
                 "escapes" => summary.escapes = true,
+                "unproven" => summary.unproven = true,
                 word => {
                     if let Some(pops) = word.strip_prefix("ret=") {
                         summary.pops = Ok(pops.parse().ok()?);
@@ -758,6 +772,8 @@ pub(crate) fn summarize_graph(
     // hands on.
     let mut forwarded: Vec<(u8, u64)> = Vec::new();
     let mut factory = InstructionInfoFactory::new();
+    // A nested callee's pops that only its returns show.
+    let mut unproven = false;
     let report = walk(
         graph,
         &mut |_record, instruction, state| {
@@ -788,6 +804,7 @@ pub(crate) fn summarize_graph(
                     return CallStep::Unknown;
                 }
                 if let Ok(pops) = callee.pops {
+                    unproven |= callee.unproven;
                     return CallStep::Pops(i64::from(pops));
                 }
             }
@@ -829,6 +846,7 @@ pub(crate) fn summarize_graph(
                     summary.other = tail.other;
                 }
                 summary.others |= tail.others;
+                unproven |= tail.unproven && tail.pops.is_ok();
                 tail.pops.ok()
             }
             ExitKind::Unresolved => None,
@@ -842,6 +860,12 @@ pub(crate) fn summarize_graph(
             Some(_) => {
                 problem.get_or_insert("unbalanced");
             }
+            // Only calls hide the depth: a callee that returns to its
+            // caller finds the return address at its `ret N`.
+            // shortcut: code that copies the return address after such a
+            // call (`push [esp]; ret 4`) gets a wrong N; track the
+            // return-address slot if hand-written callees need it.
+            None if exit.lost_at_call => unproven = true,
             None => {
                 problem.get_or_insert("depth-unknown");
             }
@@ -858,6 +882,7 @@ pub(crate) fn summarize_graph(
         (None, Some(pops)) => Ok(pops),
         (None, None) => Err("no-return".to_owned()),
     };
+    summary.unproven = unproven && summary.pops.is_ok();
     summary
 }
 
@@ -1045,6 +1070,10 @@ pub(crate) struct State {
     esp: Option<i64>,
     /// The frame pointer, when it holds an entry-relative stack address.
     ebp: Option<i64>,
+    /// `esp` is unknown only because calls whose effect is not known
+    /// moved it by an unknown amount, and pushes, pops and immediate
+    /// adjustments since: nothing else replaced it.
+    lost_at_call: bool,
     /// Registers that may still hold their value from entry (bit per
     /// [`REGISTERS`] entry).
     entry: u8,
@@ -1062,6 +1091,7 @@ impl State {
         Self {
             esp: Some(0),
             ebp: None,
+            lost_at_call: false,
             entry: 0xff,
             written_bytes: [0; 8],
             slots: [None; 8],
@@ -1081,10 +1111,17 @@ impl State {
             }
             written_bytes[index] = self.written_bytes[index] & other.written_bytes[index];
         }
+        // Unknown on a side only through calls, or known on it.
+        let lost = |state: &Self| state.esp.is_none() && state.lost_at_call;
+        let esp = same(self.esp, other.esp);
         (
             Self {
-                esp: same(self.esp, other.esp),
+                esp,
                 ebp: same(self.ebp, other.ebp),
+                lost_at_call: esp.is_none()
+                    && !conflict
+                    && (lost(self) || self.esp.is_some())
+                    && (lost(other) || other.esp.is_some()),
                 entry: self.entry | other.entry,
                 written_bytes,
                 slots,
@@ -1119,6 +1156,8 @@ enum ExitKind {
 struct Exit {
     kind: ExitKind,
     esp: Option<i64>,
+    /// See [`State::lost_at_call`].
+    lost_at_call: bool,
 }
 
 #[derive(Debug, Default)]
@@ -1181,6 +1220,7 @@ fn walk(
                 // after it.
                 state.esp = None;
                 state.ebp = None;
+                state.lost_at_call = false;
                 state.slots = [None; 8];
                 last = None;
                 continue;
@@ -1205,6 +1245,7 @@ fn walk(
                     Exit {
                         kind,
                         esp: state.esp,
+                        lost_at_call: state.lost_at_call,
                     },
                 );
                 report.returns.insert(record.address, state.esp);
@@ -1250,6 +1291,7 @@ fn walk(
                 Exit {
                     kind,
                     esp: state.esp,
+                    lost_at_call: state.lost_at_call,
                 },
             );
         }
@@ -1348,17 +1390,22 @@ fn transfer(
                 state.ebp = ebp.and_then(|ebp| esp_before.map(|before| before + ebp));
                 esp_before.map(|before| before + esp)
             }
-            CallStep::Unknown => None,
+            CallStep::Unknown => {
+                state.lost_at_call |= esp_before.is_some();
+                None
+            }
         };
         return;
     }
     match instruction.mnemonic() {
         Mnemonic::Leave => {
+            state.lost_at_call = false;
             state.esp = ebp_before.map(|ebp| ebp + 4);
             state.ebp = None;
             return;
         }
         Mnemonic::Enter => {
+            state.lost_at_call = false;
             if instruction.immediate8_2nd() == 0 {
                 let frame = esp_before.map(|esp| esp - 4);
                 state.ebp = frame;
@@ -1400,9 +1447,18 @@ fn transfer(
         state.esp = match (instruction.mnemonic(), source_register, immediate) {
             (Mnemonic::Add, None, Some(value)) => esp_before.map(|esp| esp + value),
             (Mnemonic::Sub, None, Some(value)) => esp_before.map(|esp| esp - value),
-            (Mnemonic::Mov, Some(Register::EBP), _) => ebp_before,
-            (Mnemonic::Lea, _, _) => lea_base(esp_before, ebp_before),
-            _ => None,
+            (Mnemonic::Mov, Some(Register::EBP), _) => {
+                state.lost_at_call = false;
+                ebp_before
+            }
+            (Mnemonic::Lea, _, _) => {
+                state.lost_at_call = false;
+                lea_base(esp_before, ebp_before)
+            }
+            _ => {
+                state.lost_at_call = false;
+                None
+            }
         };
     } else if writes_esp {
         // Pushes, pops and the other implicit stack operations. A pop of
@@ -1411,6 +1467,7 @@ fn transfer(
         state.esp = if increment != 0 && destination != Some(Register::ESP) {
             esp_before.map(|esp| esp + increment)
         } else {
+            state.lost_at_call = false;
             None
         };
     }
@@ -1944,6 +2001,10 @@ fn decide(
                 // callee what it reads.
                 let stack_words = if *pops > 0 {
                     words(*pops)
+                } else if callee.unproven {
+                    // Its reads past the call that hid the depth are not
+                    // seen: only the caller's cleanup counts the arguments.
+                    cleanup.and_then(words)
                 } else if !callee.escapes {
                     words(callee.stack_read.div_ceil(4) * 4)
                 } else {
@@ -1953,7 +2014,11 @@ fn decide(
                     kind,
                     callee_pops: *pops,
                     stack_words,
-                    basis: I386Basis::CalleeCode,
+                    basis: if callee.unproven {
+                        I386Basis::CalleeReturns
+                    } else {
+                        I386Basis::CalleeCode
+                    },
                 });
             }
             Err(reason) if reason == "no-return" || !returns => {

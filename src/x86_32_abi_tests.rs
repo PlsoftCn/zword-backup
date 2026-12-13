@@ -178,8 +178,28 @@ fn an_unbalanced_or_unknown_stack_leaves_the_pops_unknown() {
         summary_of(&caller, &[(0x402000, pops(0))]).pops,
         Err("unbalanced".to_owned())
     );
+    // A nested callee nothing is known about: the return still says what
+    // the caller pops, as an unproven depth.
+    let summary = summary_of(&caller, &[]);
+    assert_eq!((summary.pops.clone(), summary.unproven), (Ok(0), true));
+    assert_eq!(CalleeStack::parse(&summary.words()), Some(summary));
+    // ... and so does every caller that counts on that summary.
+    let summary = summary_of(
+        &caller,
+        &[(
+            0x402000,
+            CalleeStack {
+                unproven: true,
+                ..pops(8)
+            },
+        )],
+    );
+    assert_eq!((summary.pops, summary.unproven), (Ok(0), true));
+    // Anything else that loses the stack pointer leaves it unknown:
+    // mov esp, eax; ret
+    let replaced = graph(vec![block(0x401000, &[0x8b, 0xe0, 0xc3], &[])]);
     assert_eq!(
-        summary_of(&caller, &[]).pops,
+        summary_of(&replaced, &[]).pops,
         Err("depth-unknown".to_owned())
     );
     // A frame pointer restores the stack whatever the nested call did:
@@ -347,6 +367,42 @@ fn calls_are_modeled_from_callee_evidence_and_checked_against_the_returns() {
         [Effect::Call { .. }, Effect::Opaque { reason }]
             if reason == "32-bit call stack and ABI effects are not modeled"
     ));
+}
+
+#[test]
+fn an_unproven_caller_clean_callee_takes_its_arguments_from_the_cleanup() {
+    let call_of = |code: &[u8], call: u64| {
+        let mut caller = graph(vec![block(0x401000, code, &[])]);
+        warn(
+            &mut caller,
+            0x402000,
+            &CalleeStack {
+                unproven: true,
+                ..pops(0)
+            },
+        );
+        let ir =
+            crate::ir::lift_function_for_schema(&caller, crate::ir::I386_ABI_IR_SCHEMA_VERSION);
+        match effects_of(&ir.blocks, call).first() {
+            Some(Effect::AbiCall {
+                convention: CallConvention::I386(call),
+                ..
+            }) => *call,
+            other => panic!("unexpected effects: {other:?}"),
+        }
+    };
+    // push 42; call 0x402000; add esp, 4; ret
+    let code = [
+        0x6a, 0x2a, 0xe8, 0xf9, 0x0f, 0x00, 0x00, 0x83, 0xc4, 0x04, 0xc3,
+    ];
+    let call = call_of(&code, 0x401002);
+    assert_eq!(
+        (call.stack_words, call.basis),
+        (Some(1), I386Basis::CalleeReturns)
+    );
+    // Without a cleanup the argument count stays unknown: call 0x402000; ret
+    let code = [0xe8, 0xfb, 0x0f, 0x00, 0x00, 0xc3];
+    assert_eq!(call_of(&code, 0x401000).stack_words, None);
 }
 
 #[test]
