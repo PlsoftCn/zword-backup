@@ -223,8 +223,8 @@ zword sweep-export ./app --output app.tsv     # decompile everything
 
 | Area | Supported |
 | --- | --- |
-| **Executables and libraries** | ELF and `.so`; PE/PE32+ `.exe`, `.dll`, `.sys`, `.efi` and friends; Mach-O thin, universal and fileset |
-| **Instruction sets** | x86-64, i386, AArch64 (including arm64e), ARM32 and Thumb, RISC-V, PowerPC, MIPS32/64, R5900, Cell PPU and SPU, SPARC, AVR, Xtensa |
+| **Executables and libraries** | ELF and `.so`; PE/PE32+ `.exe`, `.dll`, `.sys`, `.efi` and friends; 16-bit NE (Windows 3.x and OS/2 1.x); Mach-O thin, universal and fileset |
+| **Instruction sets** | x86-64, i386, 16-bit x86, AArch64 (including arm64e), ARM32 and Thumb, RISC-V, PowerPC, MIPS32/64, R5900, Cell PPU and SPU, SPARC, AVR, Xtensa |
 | **Apple** | IPSW, kernelcaches, dyld shared caches with subcaches, chained fixups, Objective-C and Swift metadata, IMG4/IM4P, iBoot, SEP, RTKit, DeviceTree, APFS, OTA and cryptex archives |
 | **Managed and bytecode** | .NET CIL, Android DEX, Java class, JAR and JMOD, WebAssembly |
 | **Containers** | ZIP, IPA, APK, UDIF disk images, HFS+, APFS, static archives (`.a`, `.lib`) and objects |
@@ -235,7 +235,7 @@ zword sweep-export ./app --output app.tsv     # decompile everything
 
 ## Documentation
 
-[Install](docs/install.md) · [Quickstart](docs/quickstart.md) · [Agent quickstart](docs/quickstart-agents.md) · [Agent workflow](docs/agent-workflow.md) · [Command reference](docs/cli-reference.md) · [Pseudocode semantics](docs/pseudocode-semantics.md) · [Coming from Ghidra or IDA](docs/coming-from-ghidra.md) · [Apple firmware](docs/apple-firmware.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md)
+[Install](docs/install.md) · [Quickstart](docs/quickstart.md) · [Agent quickstart](docs/quickstart-agents.md) · [Agent workflow](docs/agent-workflow.md) · [Command reference](docs/cli-reference.md) · [Pseudocode semantics](docs/pseudocode-semantics.md) · [Coming from Ghidra or IDA](docs/coming-from-ghidra.md) · [Apple firmware](docs/apple-firmware.md) · [16-bit NE](docs/ne-16bit.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md)
 
 ## License
 

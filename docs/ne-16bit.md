@@ -1,6 +1,4 @@
-# 16-bit NE Binary Decoding — Implementation Summary
-
-## Status: ✅ IMPLEMENTED AND WORKING
+# 16-bit NE Binary Decoding
 
 16-bit NE (New Executable) binaries — the format of Windows 3.x and OS/2 1.x
 programs — are now decoded and **decompiled to pseudocode** by zword's native
@@ -113,7 +111,7 @@ zword xrefs ENCRYP.EXE 0x40000
 
 ## Verified against real binaries
 
-Tested with Windows 3.x / VB 3.0 era files in `/home/isaiah/dev/dad/encryptit`:
+Tested with Windows 3.x / VB 3.0 era files:
 
 - `CMDIALOG.VBX` — entry point decompiles to ~45 lines of pseudocode with a
   recovered control-flow graph.

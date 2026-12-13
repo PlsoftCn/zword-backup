@@ -13,9 +13,9 @@ Optimize for the fastest qualifying results on a published, representative corpu
 ## Layers
 
 1. **Artifact graph:** identify containers and children by content, preserve paths and hashes, and open children lazily. Targets include ZIP/IPSW/IPA/APK, DMG, IMG4/IM4P, kernelcache, and dyld shared cache.
-2. **Image loaders:** map source bytes, runtime addresses, imports, exports, relocations, symbols, and platform metadata. Targets include ELF, PE/COFF, Mach-O/fat Mach-O, Wasm, managed PE, DEX, and raw firmware images. Console-specific ELF must work without section headers.
+2. **Image loaders:** map source bytes, runtime addresses, imports, exports, relocations, symbols, and platform metadata. Targets include ELF, PE/COFF, 16-bit NE, Mach-O/fat Mach-O, Wasm, managed PE, DEX, and raw firmware images. Console-specific ELF must work without section headers.
 3. **Code discovery:** recover functions, basic blocks, control flow, calls, references, data, and strings. Attach evidence and confidence to inferred boundaries and indirect edges.
-4. **Semantic frontends:** decode and lift x86-64, x86-32, AArch64/arm64e, ARM32/Thumb, and other instruction sets into a versioned, architecture-neutral IR. Unsupported instruction effects remain explicit.
+4. **Semantic frontends:** decode and lift x86-64, x86-32, 16-bit x86, AArch64/arm64e, ARM32/Thumb, and other instruction sets into a versioned, architecture-neutral IR. Unsupported instruction effects remain explicit.
 5. **Decompiler:** construct SSA, propagate constants, recover stack variables and calling conventions, infer types, structure control flow, and render C-like pseudocode. Track every IR operation and pseudocode token back to source bytes and virtual addresses.
 6. **Durable analysis:** store per-function discovery, IR, pseudocode, type revisions, and status. A resumable whole-artifact job prioritizes interactive agent requests. Agents can page through stored results without rerunning analysis.
 7. **Interfaces:** a Rust CLI with bounded JSON responses and a fully agent-facing MCP server over the same engine. MCP HTTP mode must serve multiple concurrent agents with bounded work, shared persistent artifacts, and pinned pagination. Source codebase indexing uses the same artifact and reference model.
