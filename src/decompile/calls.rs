@@ -1957,6 +1957,18 @@ pub fn import_name(target: &PeImportTarget) -> String {
 /// The name an import is printed under: the qualified name of a decorated
 /// C++ import, which `crate::demangle_msvc` reads from the decoration, and
 /// [`import_name`] otherwise. The decorated name stays in the provenance.
+/// The name a 16-bit NE import prints under: `MODULE!Name` for an import by
+/// name, `MODULE.ordinal` for one by ordinal.
+pub fn ne_import_display_name(target: &PeImportTarget) -> String {
+    match (&target.name, target.ordinal) {
+        (Some(name), _) if !name.text.is_empty() => {
+            format!("{}!{}", target.library.text, name.text)
+        }
+        (_, Some(ordinal)) => format!("{}.{}", target.library.text, ordinal),
+        _ => target.library.text.clone(),
+    }
+}
+
 pub fn import_display_name(target: &PeImportTarget) -> String {
     target
         .name
@@ -4364,6 +4376,25 @@ fn describe(
             (
                 CalleeKind::Import,
                 Some(import_display_name(target)),
+                None,
+                Some(Callee::Import {
+                    library: &target.library.text,
+                    name: target.name.as_ref().map(|name| name.text.as_str()),
+                    ordinal: target.ordinal,
+                }),
+            )
+        }
+        // A 16-bit NE far call or far jump whose inline pointer a relocation
+        // record patches: the transfer names the imported module and function.
+        // An internal NE relocation keeps an empty library and falls through
+        // to the direct-target arm below, which resolves it as an address.
+        (Target::Direct { .. }, Some(transfer))
+            if !transfer.target.library.text.is_empty() =>
+        {
+            let target = &transfer.target;
+            (
+                CalleeKind::Import,
+                Some(ne_import_display_name(target)),
                 None,
                 Some(Callee::Import {
                     library: &target.library.text,

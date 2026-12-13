@@ -357,6 +357,7 @@ pub struct Image {
     open_warnings: Vec<String>,
     go_call_index: GoCallIndex,
     pe_import_index: PeImportCache,
+    ne_relocations: NeRelocationCache,
     xbe_kernel_imports: Vec<xbe::XbeKernelImport>,
     macho_slice: Option<Range<u64>>,
     high_vm_segments: BTreeSet<usize>,
@@ -516,6 +517,10 @@ pub(crate) struct GoImageFunctions {
 
 pub(crate) type GoCallIndex = OnceLock<Result<Option<Arc<GoImageFunctions>>, String>>;
 pub(crate) type PeImportCache = OnceLock<Result<Option<Arc<PeImportIndex>>, String>>;
+/// The resolved far-pointer relocations of a 16-bit NE module, by the
+/// linearized address each one patches.
+pub(crate) type NeRelocationCache =
+    OnceLock<Result<Option<Arc<BTreeMap<u64, crate::ne::NeRelocation>>>, String>>;
 pub(crate) type ArmModeCache = OnceLock<Result<Arc<ArmModeIndex>, String>>;
 
 #[derive(Default)]
@@ -768,6 +773,40 @@ pub(crate) fn xbe_image_info(header: &xbe::XbeInfo) -> ImageInfo {
     }
 }
 
+/// The image layout of a parsed 16-bit NE module. Each segment keeps its
+/// own number in the high word of its address; code segments are the
+/// executable ones and data segments the readable, writable ones.
+fn ne_image_info(module: &crate::ne::NeModule) -> ImageInfo {
+    let shift = if module.header.alignment_shift == 0 {
+        9
+    } else {
+        module.header.alignment_shift
+    };
+    ImageInfo {
+        format: "ne".to_owned(),
+        architecture: "i386".to_owned(),
+        entry: Some(module.entry),
+        segments: module
+            .segments
+            .iter()
+            .map(|segment| Segment {
+                name: Some(format!("segment {}", segment.number)),
+                address: segment.address(),
+                memory_size: segment.memory_extent(),
+                file_offset: segment.file_offset(shift),
+                file_size: segment.file_size(),
+                readable: true,
+                writable: !segment.is_code(),
+                executable: segment.is_code(),
+            })
+            .collect(),
+        cli_directory: None,
+        encryption: None,
+        architecture_variant: None,
+        armv7_macho_entry: None,
+    }
+}
+
 struct ElfMetadataRegion {
     address: u64,
     offset: u64,
@@ -983,6 +1022,18 @@ impl Image {
                 armv7_macho_entry: None,
             };
             (info, ElfMetadata::default(), BTreeSet::new())
+        } else if let Some(offset) = crate::ne::probe(&mut source)? {
+            // A 16-bit NE module: its segments are linearized one segment
+            // per 64 KiB window, so a segment's offset o in segment n is
+            // the address (n << 16) | o.
+            let module = crate::ne::parse_ne(&mut source, offset)?;
+            open_warnings.push(
+                "NE code is addressed one segment per 64 KiB window: a segment's offset o in \
+                 segment n is the address (n << 16) | o, and the module's entry is its CS:IP \
+                 linearized the same way"
+                    .to_owned(),
+            );
+            (ne_image_info(&module), ElfMetadata::default(), BTreeSet::new())
         } else {
             let (info, high_vm_segments, symbols_hidden) =
                 parse_object(&source, &mut open_warnings)?;
@@ -1031,6 +1082,7 @@ impl Image {
             open_warnings,
             go_call_index: OnceLock::new(),
             pe_import_index: OnceLock::new(),
+            ne_relocations: OnceLock::new(),
             xbe_kernel_imports,
             macho_slice: None,
             high_vm_segments,
@@ -1153,6 +1205,7 @@ impl Image {
                 open_warnings,
                 go_call_index: OnceLock::new(),
                 pe_import_index: OnceLock::new(),
+                ne_relocations: OnceLock::new(),
                 xbe_kernel_imports: Vec::new(),
                 macho_slice: Some(range),
                 high_vm_segments,
@@ -1246,6 +1299,7 @@ impl Image {
             open_warnings: Vec::new(),
             go_call_index: OnceLock::new(),
             pe_import_index: OnceLock::new(),
+            ne_relocations: OnceLock::new(),
             xbe_kernel_imports: Vec::new(),
             macho_slice: None,
             high_vm_segments,
@@ -1315,6 +1369,7 @@ impl Image {
             open_warnings: crate::raw_firmware::view_warnings(view),
             go_call_index: OnceLock::new(),
             pe_import_index: OnceLock::new(),
+            ne_relocations: OnceLock::new(),
             xbe_kernel_imports: Vec::new(),
             macho_slice: None,
             high_vm_segments: BTreeSet::new(),
@@ -1533,6 +1588,7 @@ impl Image {
             open_warnings: Vec::new(),
             go_call_index: OnceLock::new(),
             pe_import_index: OnceLock::new(),
+            ne_relocations: OnceLock::new(),
             xbe_kernel_imports: Vec::new(),
             macho_slice: None,
             high_vm_segments: BTreeSet::new(),
@@ -3144,6 +3200,35 @@ impl Image {
             .as_ref()
             .map(|index| index.as_deref())
             .map_err(String::as_str)
+    }
+
+    /// The resolved far-pointer relocations of a 16-bit NE module, by the
+    /// linearized address each one patches. `None` for any other format.
+    pub(crate) fn ne_relocation_index(&self) -> Result<Option<&BTreeMap<u64, crate::ne::NeRelocation>>, &str> {
+        self.ne_relocations
+            .get_or_init(|| self.open_ne_relocations())
+            .as_ref()
+            .map(|index| index.as_deref())
+            .map_err(String::as_str)
+    }
+
+    fn open_ne_relocations(&self) -> Result<Option<Arc<BTreeMap<u64, crate::ne::NeRelocation>>>, String> {
+        if self.info.format != "ne" {
+            return Ok(None);
+        }
+        let file = self
+            .file
+            .lock()
+            .map_err(|_| "image file lock poisoned".to_owned())?;
+        let mut source = file.try_clone().map_err(|error| format!("{error:#}"))?;
+        let offset = crate::ne::probe(&mut source)
+            .map_err(|error| format!("{error:#}"))?
+            .ok_or_else(|| "the NE image has no NE header".to_owned())?;
+        let module =
+            crate::ne::parse_ne(&mut source, offset).map_err(|error| format!("{error:#}"))?;
+        let map =
+            crate::ne::read_ne_relocations(&mut source, &module).map_err(|error| format!("{error:#}"))?;
+        Ok(Some(Arc::new(map)))
     }
 
     /// The import slots of a PE32 image, read again on every call (the

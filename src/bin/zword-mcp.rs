@@ -5913,9 +5913,17 @@ impl Zword {
             let status = match info.kind {
                 artifact::ArtifactKind::Unknown
                 | artifact::ArtifactKind::EncryptedDmg
-                | artifact::ArtifactKind::Ne
                 | artifact::ArtifactKind::Le
                 | artifact::ArtifactKind::Lx => "unsupported",
+                // A 16-bit NE module is decoded now; its image opens with a
+                // segment-linearized layout.
+                artifact::ArtifactKind::Ne => {
+                    if info.image.is_some() {
+                        "complete"
+                    } else {
+                        "unsupported"
+                    }
+                }
                 artifact::ArtifactKind::Pe => match info.clr.as_ref().map(|clr| clr.status) {
                     Some(status) => status,
                     None if pe_header

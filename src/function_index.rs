@@ -1438,8 +1438,12 @@ fn helper_signatures(
 /// The import slot an x86 or AArch64 thunk at `bytes` jumps through.
 fn thunk_slot(isa: InstructionSet, address: u64, bytes: &[u8]) -> Option<u64> {
     match isa {
-        InstructionSet::X86 | InstructionSet::X86_32 => {
-            let bits = if isa == InstructionSet::X86 { 64 } else { 32 };
+        InstructionSet::X86 | InstructionSet::X86_32 | InstructionSet::X86_16 => {
+            let bits = match isa {
+                InstructionSet::X86 => 64,
+                InstructionSet::X86_16 => 16,
+                _ => 32,
+            };
             let mut decoder =
                 iced_x86::Decoder::with_ip(bits, bytes, address, iced_x86::DecoderOptions::NONE);
             let mut instruction = decoder.decode();
@@ -1457,7 +1461,7 @@ fn thunk_slot(isa: InstructionSet, address: u64, bytes: &[u8]) -> Option<u64> {
             }
             if instruction.is_ip_rel_memory_operand() {
                 Some(instruction.ip_rel_memory_address())
-            } else if bits == 32
+            } else if matches!(bits, 16 | 32)
                 && instruction.memory_base() == iced_x86::Register::None
                 && instruction.memory_index() == iced_x86::Register::None
             {

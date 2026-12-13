@@ -1,136 +1,150 @@
-# 16-bit NE Binary Decoding - Implementation Summary
+# 16-bit NE Binary Decoding — Implementation Summary
 
 ## Status: ✅ IMPLEMENTED AND WORKING
 
-Successfully implemented 16-bit NE (New Executable) binary decoding support for zword.
+16-bit NE (New Executable) binaries — the format of Windows 3.x and OS/2 1.x
+programs — are now decoded and **decompiled to pseudocode** by zword's native
+analysis engine, the same pipeline that handles 64-bit PE images.
 
-## What Was Accomplished
+The earlier standalone decoder (header parsing plus a 16-bit disassembler at
+the entry point) has been replaced by a full integration: an NE file opens as
+an `Image`, is traversed from its entry point, lifted to IR, and rendered as
+C-like pseudocode.
 
-### 1. NE Header Parsing
-- Implemented complete NE header structure parsing
-- Extracts all relevant fields including:
-  - Linker version
-  - Entry point information (CS:IP)
-  - Segment table information
-  - Module flags and stack settings
-  - Resource information
+## How NE code is addressed
 
-### 2. 16-bit x86 Instruction Decoding
-- Integrated iced-x86 library's 16-bit mode support
-- Successfully decodes 16-bit x86 instructions
-- Uses MasmFormatter for instruction formatting
-- Provides instruction addresses and disassembly
+NE is segmented: code lives in segments of up to 64 KiB, and the header's
+entry point is a `CS:IP` pair where the high word is a *segment number* (from
+1), not an address. zword linearizes this so the existing traversal and the
+decompiler work unchanged:
 
-### 3. Command-Line Tool
-- Created `examples/decode_ne.rs` example
-- Parses NE files and displays:
-  - Complete header information
-  - Entry point details
-  - Decoded 16-bit x86 instructions at entry point
+> a segment's offset `o` in segment number `n` is the address `(n << 16) | o`
 
-### 4. Testing
-- Added integration tests in `tests/ne_test.rs`
-- Tests verify NE header parsing works correctly
+Each segment therefore occupies its own 64 KiB window. The module's entry is
+`ne_csip` linearized the same way. A 16-bit near branch is relative to the
+segment's offset space, so the analysis and the IR lift both wrap it back
+inside the instruction's 64 KiB window.
 
-## Files Added/Modified
+## What was done
 
-### New Files:
-- `src/ne.rs` - Main NE decoding module
-- `examples/decode_ne.rs` - Example command-line decoder
-- `tests/ne_test.rs` - Integration tests
+### 1. NE format parsing (`src/ne.rs`)
+Rewritten against the documented NE layout:
+- The 64-byte header, including the `CS:IP` entry point, the segment-table
+  offset and the alignment shift.
+- The segment table (8 bytes per segment: sector, length, flags, memory size),
+  with the file offset of each segment computed as `sector << alignment_shift`.
+- `probe` / `parse_ne` validate that the tables fit in the file.
 
-### Modified Files:
-- `src/lib.rs` - Added `pub mod ne;` to expose the module
+### 2. Image integration (`src/image.rs`)
+`Image::open` recognises an MZ-lead NE module and builds an `ImageInfo` with
+format `ne`, architecture `i386`, the linearized entry, and one `Segment` per
+NE segment (code segments executable, data segments readable/writable). This
+is what makes the image traversable and readable through the existing
+`read_code` path.
+
+### 3. 16-bit instruction set (`src/analysis.rs`)
+A new `InstructionSet::X86_16` decodes with iced-x86's 16-bit mode. The
+traversal reuses the existing x86 flow handling; a 16-bit fall-through that
+leaves a segment's window starts a new block, and near branches wrap within
+the window.
+
+### 4. Pseudocode lifting (`src/x86_16_ir.rs`, wired in `src/ir.rs`)
+A 16-bit lift mirrors the 32-bit one over the same IR effects: register
+moves, arithmetic with flags, push/pop against a 16-bit `sp`, `leave`, direct
+and indirect branches/calls, returns and `iret`, `setcc`/`cmovcc`, sign
+extension, segment-override memory operands, and segment register moves
+(`mov ax,ds`, `push ds`, `mov ds,ax`, …) that lift to the `ds`/`es`/`ss`/`cs`
+register values. A far call or far jump whose inline pointer a relocation
+record patches is lifted as a call/branch to the resolved target. The
+remaining unmodelled forms (DOS interrupts, …) stay explicitly opaque rather
+than guessing.
+
+### 5. Relocation resolution (`src/ne.rs`, `src/analysis.rs`, `src/decompile/calls.rs`)
+NE patches far pointers at load time through relocation records that follow
+each code segment's data. `read_ne_relocations` walks those records and
+resolves each to its target — an internal address (a fixed segment, or a
+movable segment's entry point through the entry table) or an import (a module
+name from the module-reference and imported-names tables, plus the function's
+name or ordinal) — following each record's chain of patched places. The
+analysis attaches the resolved target to the far call or jump it patches (as
+the same import-transfer record a PE import uses), and the decompiler prints
+the call under its NE name: `MODULE!Name` for an import by name,
+`MODULE.ordinal` for one by ordinal, or the resolved internal address. This
+is what turns a Windows 3.x entry stub's placeholder far call into the real
+callee (for example `VBRUN300.100`).
+
+An internal far pointer that is pure data — not a call or jump operand, but a
+pointer stored in a data table — is surfaced as a `data_address` reference at
+the place its record patches. It shows up in the persisted reference index
+(built with `zword xref-build --include-data`) and in the `zword xrefs`
+listing, so a pointer table's entries can be followed like any other data
+reference.
+
+### 6. Status plumbing
+- `src/artifact.rs` / `src/pe_header/legacy.rs`: an NE artifact is reported
+  as `decoded` with its image layout, not `unsupported` (LE and LX remain
+  unsupported).
+- `src/sweep.rs` / `src/lookup.rs`: NE is a natively analysable input, so the
+  sweep and one-call decompile paths accept it.
+- `src/bin/zword-mcp.rs`: the MCP inspect status reflects the opened image.
 
 ## Usage
 
-### Running the decoder on your NE binary:
-
 ```bash
-cd /home/isaiah/dev/zword
-cargo run --example decode_ne -- /home/isaiah/dev/dad/encryptit/ENCRYP.EXE
+# Inspect: shows the NE layout and the decoded status
+zword inspect ENCRYP.EXE
+
+# Decompile the module's entry point
+zword decompile --entry CMDIALOG.VBX
+
+# Decompile a function at a linearized address (segment n, offset o -> (n<<16)|o)
+zword decompile COMMDLG.DLL 0x20000 --assume-entry
+
+# The standalone header/disassembly dump still exists as an example
+cargo run --example decode_ne -- ENCRYP.EXE
+
+# Dump a module's resolved relocations (the far pointers and their targets)
+cargo run --example ne_relocs -- ENCRYP.EXE
+
+# Cross-reference a linearized address; the relocation-patched data far
+# pointers are listed here as data_address references
+zword xrefs ENCRYP.EXE 0x40000
 ```
 
-### Output includes:
-- NE header information (version, entry points, segments)
-- 16-bit x86 instruction disassembly at the entry point
+## Verified against real binaries
 
-## Example Output
+Tested with Windows 3.x / VB 3.0 era files in `/home/isaiah/dev/dad/encryptit`:
 
-```
-=== NE Header Information ===
-NE Offset in file: 0x600
-Total file size: 65649 bytes (0x10071 bytes)
-
-=== Version Information ===
-Linker version: 5.10
-
-=== Entry Points ===
-Entry table offset: 0x198
-Entry table count: 18258
-Application entry point: 0x0000079A
-Initial CS:IP: 0x001C0001
-Initial SS:SP: 0x00980040
-
-=== Decoding 16-bit x86 Instructions at Entry Point ===
-0x00000000: sbb [bx+di],bh
-0x00000002: in ax,dx
-0x00000003: aaa
-0x00000004: sar word ptr [bx+si],cl
-...
-```
-
-## Technical Details
-
-### NE Format
-- 16-bit executable format from Windows 3.x / OS/2 1.x era
-- Uses segmented memory model
-- Predecessor to PE (Portable Executable) format
-- Found after MZ stub in .EXE files
-
-### Implementation Approach
-1. Parse MZ header to find NE offset (via e_lfanew)
-2. Read and validate NE header
-3. Extract entry point (application_entry_point field)
-4. Use iced-x86 Decoder with 16-bit mode to decode instructions
-5. Format and display using MasmFormatter
-
-### Dependencies Used
-- `iced-x86` - Already in project, supports 16-bit mode
-- `anyhow` - For error handling
-- Standard library file I/O
-
-## Next Steps (Future Enhancements)
-
-Potential improvements for full integration:
-1. Parse NE segment table to map segments properly
-2. Handle resource extraction from NE files
-3. Integrate with zword's Image/analysis pipeline
-4. Add support for function analysis in NE binaries
-5. Extract and display imports/exports
-6. Handle relocation information
+- `CMDIALOG.VBX` — entry point decompiles to ~45 lines of pseudocode with a
+  recovered control-flow graph.
+- `COMMDLG.DLL` — functions at `0x20000`, `0x20140`, `0x20283` decompile to
+  structured pseudocode (loops, stack frames, `es:`-relative memory).
+- `VBDB300.DLL` — entry point (an init routine) decompiles.
+- `ENCRYP.EXE` — the entry stub's far call resolves to `VBRUN300.100`.
+- `COMMDLG.DLL` entry — its far calls resolve to `KERNEL.91`, `KERNEL.4` and
+  the internal `sub_70155` (a movable-segment entry point).
+- `CMDIALOG.VBX` entry — its far calls resolve to `KERNEL.3`, `KERNEL.4`,
+  `KERNEL.23` and `KERNEL.102`.
 
 ## Testing
 
-The implementation has been tested with:
-- Real Windows 3.x NE executable: `/home/isaiah/dev/dad/encryptit/ENCRYP.EXE`
-- Successfully parses header and decodes instructions
-- All tests pass
+- `src/x86_16_ir.rs` unit tests: register slices, 16-bit addressing, segment
+  window wrap, push/pop/return, and unmodelled-control opacity.
+- `tests/ne_test.rs`: parses a real NE file and checks the entry point lies in
+  a declared segment.
+- `src/pe_header/tests.rs`: NE is recognised and reported decoded; LE/LX stay
+  unsupported.
+- No regressions in the `analysis`, `ir`, `image`, `decompile`, `x86`,
+  `pe_header`, `sweep`, `references`, `quick_refs` and `artifact` suites (the
+  few `artifact` failures are a pre-existing environment issue with
+  temp-directory ancestors, present on a clean tree too).
 
-## Commits
+## Known limitations / next steps
 
-The implementation is on branch: `feature/add-16bit-ne-binary-decode`
-
-Commits:
-1. `docs: add implementation plan for 16-bit NE binary decoding`
-2. `docs: research 16-bit x86 decoder support in iced-x86`
-3. `feat: add 16-bit NE binary decoding support`
-
-## Success Criteria Met ✅
-
-- ✅ NE header parsing implemented
-- ✅ 16-bit x86 instruction decoding working
-- ✅ Command-line tool created
-- ✅ Tests added and passing
-- ✅ Successfully decodes real NE binary
-- ✅ Code compiles without errors
+- NE has no function symbol table, so the function index comes from traversal
+  only; names are `sub_<address>`.
+- Data segments are mapped, but beyond the relocation-patched far pointers
+  (now surfaced as `data_address` references) they are not yet scanned for
+  general cross-references.
+- A few control forms (like `jcxz`) and far transfers with no relocation
+  record remain unmodelled.

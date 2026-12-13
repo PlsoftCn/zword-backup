@@ -420,6 +420,7 @@ impl DataDetector {
         let found = match isa {
             InstructionSet::X86 => self.x86.find(record),
             InstructionSet::X86_32
+            | InstructionSet::X86_16
             | InstructionSet::Arm32(_)
             | InstructionSet::MipsI
             | InstructionSet::R5900
@@ -462,6 +463,20 @@ pub fn build_with_options(
     include_data: bool,
 ) -> Result<ReferenceIndex> {
     build_with_limits(root, binary_id, sweep_id, include_data, IndexLimits::FULL)
+}
+
+/// The internal-target far pointers of a 16-bit NE input binary, for
+/// indexing as data references. `None` when the input is not an NE module or
+/// its relocations do not resolve.
+fn ne_far_pointers(root: &Path, binary_id: &str) -> Option<Vec<crate::ne::NeFarPointerRef>> {
+    let path = crate::store::open_snapshot(root, binary_id).ok()?;
+    let mut file = File::open(&path).ok()?;
+    let offset = crate::ne::probe(&mut file).ok()??;
+    let module = crate::ne::parse_ne(&mut file, offset).ok()?;
+    let mut bytes = Vec::new();
+    file.seek(SeekFrom::Start(0)).ok()?;
+    file.read_to_end(&mut bytes).ok()?;
+    Some(crate::ne::ne_internal_far_pointers(&module, &bytes))
 }
 
 /// The bounds of one build. Tests lower them to reach each one with a
@@ -623,6 +638,9 @@ fn build_with_limits(
     let mut rows = Vec::new();
     let mut graphs = Vec::new();
     let mut data = include_data.then(DataDetector::default);
+    // A 16-bit NE module's internal far pointers are indexed as data
+    // references where they fall inside a recovered function.
+    let ne_far_ptrs = ne_far_pointers(root, binary_id).filter(|pointers| !pointers.is_empty());
     for pin in pins {
         if graphs.len() == limits.graphs {
             coverage.budget_limited = true;
@@ -794,6 +812,53 @@ fn build_with_limits(
         coverage.resolved_table_sites += resolved_tables;
         coverage.annotated_import_sites += annotated_imports;
         coverage.unresolved_direct_sites += unresolved;
+        // The module's internal far pointers are data references. A data
+        // table entry is not part of a single function, so they are indexed
+        // under the first graph — the entry of an NE sweep. Far call and far
+        // jump operands are left out: the transfer itself already references
+        // the target.
+        if include_data && graphs.is_empty() {
+            if let Some(far_pointers) = &ne_far_ptrs {
+                let mut transfers: Vec<(u64, u64)> = Vec::new();
+                for block in &graph.blocks {
+                    for instruction in &block.instructions {
+                        if instruction.pe_import.is_some() {
+                            transfers.push((
+                                instruction.address,
+                                instruction
+                                    .address
+                                    .saturating_add(u64::from(instruction.size.max(1))),
+                            ));
+                        }
+                    }
+                }
+                for far in far_pointers {
+                    if transfers
+                        .iter()
+                        .any(|&(start, end)| far.source >= start && far.source < end)
+                    {
+                        continue;
+                    }
+                    if runs.received + rows.len() == limits.references {
+                        coverage.budget_limited = true;
+                        break;
+                    }
+                    let mut bytes = [0u8; 15];
+                    bytes[..4].copy_from_slice(&far.bytes);
+                    rows.push(Row {
+                        target: far.target,
+                        source: far.source,
+                        // The first graph: `graphs` is not pushed until after
+                        // this block, so its length is this graph's index.
+                        graph: graphs.len() as u32,
+                        kind: ReferenceKind::DataAddress,
+                        size: 4,
+                        bytes,
+                        has_setup: false,
+                    });
+                }
+            }
+        }
         graphs.push(pin);
         // Between two graphs, so that a run holds whole graphs.
         if rows.len() >= limits.run_rows {

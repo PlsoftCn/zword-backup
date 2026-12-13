@@ -5049,7 +5049,6 @@ pub fn unsupported_input(path: &Path) -> Option<String> {
             return crate::coff_obj::probe(head, length)
                 .and_then(crate::coff_obj::unsupported_reason);
         }
-        ArtifactKind::Ne => crate::pe_header::legacy::LegacyFormat::Ne.reason(),
         ArtifactKind::Le => crate::pe_header::legacy::LegacyFormat::Le.reason(),
         ArtifactKind::Lx => crate::pe_header::legacy::LegacyFormat::Lx.reason(),
         // MH_PRELOAD (filetype 5): firmware whose segments describe a
@@ -5072,6 +5071,7 @@ pub fn unsupported_input(path: &Path) -> Option<String> {
         }
         ArtifactKind::Elf
         | ArtifactKind::Pe
+        | ArtifactKind::Ne
         | ArtifactKind::PsxExe
         | ArtifactKind::Xbe
         | ArtifactKind::MachO

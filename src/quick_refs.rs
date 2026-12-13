@@ -2371,6 +2371,8 @@ pub(crate) fn pointer_format(image: &Image) -> (usize, bool, bool) {
             | InstructionSet::Power(crate::power::Variant::Ppc32)
             | InstructionSet::Sparc(crate::sparc::Variant::Sparc32),
         ) => (4, false),
+        // NE data holds 16-bit offsets; far pointers carry a selector.
+        Some(InstructionSet::X86_16) => (2, false),
         // AVR data holds 16-bit pointers (to data, or to code words).
         Some(InstructionSet::Avr) => (2, false),
         Some(InstructionSet::Xtensa) => (4, false),
@@ -2665,6 +2667,7 @@ pub fn build(
             let readable = match isa {
                 Some(InstructionSet::X86) => scan_x86(&mut scan, &mut window, 64, &mut info),
                 Some(InstructionSet::X86_32) => scan_x86(&mut scan, &mut window, 32, &mut info),
+                Some(InstructionSet::X86_16) => scan_x86(&mut scan, &mut window, 16, &mut info),
                 Some(InstructionSet::Aarch64) => scan_aarch64(&mut scan, &mut window),
                 Some(InstructionSet::Arm32(default)) => scan_arm32(
                     &mut scan,
@@ -2715,6 +2718,28 @@ pub fn build(
         &mut rows,
         &mut coverage,
     );
+
+    // A 16-bit NE module's relocation records patch far pointers; the
+    // internal ones are data references at the places they patch.
+    if isa == Some(InstructionSet::X86_16) {
+        if let Ok(Some(relocations)) = image.ne_relocation_index() {
+            let ne_layout = Layout::new(image);
+            let mut ne_scan = Scan {
+                layout: &ne_layout,
+                rows: &mut rows,
+                lengths: &mut Vec::new(),
+                coverage: &mut coverage,
+                function: NO_FUNCTION,
+                start: 0,
+                end: 0,
+            };
+            for (source, target) in relocations.iter() {
+                if let crate::ne::NeRelocation::Internal { address } = target {
+                    ne_scan.data(RefKind::DataAddress, *source, *address, 4);
+                }
+            }
+        }
+    }
 
     let mut decoded: Vec<Row> = (0..rows.len() / ROW_BYTES)
         .map(|ordinal| Row::decode(&rows, ordinal * ROW_BYTES))
@@ -2774,6 +2799,9 @@ pub fn build(
             }
             Some(InstructionSet::X86_32) => {
                 "i386: absolute memory operands and immediates equal to a mapped address"
+            }
+            Some(InstructionSet::X86_16) => {
+                "16-bit NE: absolute 16-bit memory operands and immediates equal to a mapped address"
             }
             Some(InstructionSet::Aarch64) => {
                 "AArch64: adr, literal loads, and adrp paired with add or a scaled load within \

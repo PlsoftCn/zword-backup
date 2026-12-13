@@ -3399,7 +3399,7 @@ impl Traversal<'_> {
     fn scan(&mut self, gaps: &[ExecutableRange], plt_got: Option<u64>) -> usize {
         let lookahead = match self.isa {
             InstructionSet::X86 if plt_got.is_some() => 11,
-            InstructionSet::X86 | InstructionSet::X86_32 => 3,
+            InstructionSet::X86 | InstructionSet::X86_32 | InstructionSet::X86_16 => 3,
             InstructionSet::Aarch64 => 15,
             InstructionSet::Arm32(_)
             | InstructionSet::MipsI

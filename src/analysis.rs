@@ -221,6 +221,10 @@ pub(crate) fn is_noreturn_name(name: &str, defined: bool) -> bool {
 pub(crate) enum InstructionSet {
     X86,
     X86_32,
+    /// 16-bit x86 in real-addressed mode: the code of a 16-bit NE module,
+    /// decoded with iced-x86's 16-bit decoder over the segment-linearized
+    /// address space.
+    X86_16,
     Aarch64,
     Arm32(ArmMode),
     MipsI,
@@ -251,6 +255,8 @@ impl InstructionSet {
         match architecture {
             "x86_64" => Some(Self::X86),
             "i386" if matches!(format, "elf" | "pe" | crate::xbe::FORMAT) => Some(Self::X86_32),
+            // A 16-bit NE module is 16-bit x86 code, segmented.
+            "i386" if format == "ne" => Some(Self::X86_16),
             // Raw ARM32 firmware views (raw_firmware) decode like ARM ELF code.
             "arm" if matches!(format, "elf" | "raw_firmware") => Some(Self::Arm32(ArmMode::Arm)),
             "mipsel" if matches!(format, "elf" | "ps-x-exe") => Some(Self::MipsI),
@@ -292,7 +298,7 @@ impl InstructionSet {
 
     pub(crate) fn max_instruction_bytes(self) -> usize {
         match self {
-            Self::X86 | Self::X86_32 => MAX_X86_INSTRUCTION_BYTES as usize,
+            Self::X86 | Self::X86_32 | Self::X86_16 => MAX_X86_INSTRUCTION_BYTES as usize,
             Self::Aarch64 => aarch64::INSTRUCTION_BYTES,
             Self::Arm32(_)
             | Self::MipsI
@@ -327,7 +333,7 @@ impl InstructionSet {
 
     pub(crate) fn address_space_end(self) -> u64 {
         match self {
-            Self::X86_32 | Self::Arm32(_) | Self::MipsI | Self::R5900 => 1 << 32,
+            Self::X86_32 | Self::X86_16 | Self::Arm32(_) | Self::MipsI | Self::R5900 => 1 << 32,
             Self::Cell(isa) => isa.address_space_end(),
             Self::Riscv(xlen) => xlen.address_space_end(),
             Self::Power(variant) => variant.address_space_end(),
@@ -551,7 +557,16 @@ impl DecodedInstruction {
                     OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
                 ) =>
             {
-                Some(instruction.near_branch_target())
+                let target = instruction.near_branch_target();
+                if instruction.op0_kind() == OpKind::NearBranch16 {
+                    // A 16-bit near branch (only a 16-bit decoder produces
+                    // one) is relative to the segment's offset space: it
+                    // wraps within the instruction's 64 KiB window.
+                    let base = address & !0xffff;
+                    Some(base | (target.wrapping_sub(base) & 0xffff))
+                } else {
+                    Some(target)
+                }
             }
             Self::Aarch64(Ok(instruction), _) => aarch64::direct_target(address, instruction),
             Self::Aarch64Ext(instruction) => instruction.direct_target(address),
@@ -788,6 +803,9 @@ impl<'a> InstructionDecoder<'a> {
             InstructionSet::X86 => Self::X86(Decoder::with_ip(64, bytes, ip, DecoderOptions::NONE)),
             InstructionSet::X86_32 => {
                 Self::X86(Decoder::with_ip(32, bytes, ip, DecoderOptions::NONE))
+            }
+            InstructionSet::X86_16 => {
+                Self::X86(Decoder::with_ip(16, bytes, ip, DecoderOptions::NONE))
             }
             InstructionSet::Aarch64 => Self::Aarch64 {
                 remaining: bytes,
@@ -2359,7 +2377,7 @@ fn go_call_evidence(
     });
     let file_offset = |offset| index.table_file_offset.checked_add(offset);
     let callee = target
-        .filter(|_| isa != InstructionSet::X86_32)
+        .filter(|_| !matches!(isa, InstructionSet::X86_32 | InstructionSet::X86_16))
         .and_then(|function| {
             let proof = function.arg_liveness?;
             Some(GoCallTargetEvidence {
@@ -3639,6 +3657,9 @@ fn analyze_function_as(
     if annotate_imports {
         annotate_pe_imports(image, &mut graph, isa);
     }
+    if image.info.format == "ne" {
+        annotate_ne_relocations(image, &mut graph);
+    }
     if xbe_kernel_imports {
         annotate_xbe_kernel_imports(image, &mut graph);
     }
@@ -4373,6 +4394,68 @@ fn aarch64_slot_jump(block: &Block, index: usize) -> Option<pe_import_calls::PeI
             setup_address: Some(setup),
         }),
         Known::Address(..) => None,
+    }
+}
+
+/// Name the far calls and far jumps a 16-bit NE module's relocation records
+/// patch. Each record patches a far pointer; a far call or far jump whose
+/// inline pointer sits at a patched place becomes a call to the record's
+/// target — an internal address, or an import the decompiler names.
+fn annotate_ne_relocations(image: &Image, graph: &mut FunctionGraph) {
+    let Ok(Some(relocations)) = image.ne_relocation_index() else {
+        return;
+    };
+    for block in &mut graph.blocks {
+        for record in &mut block.instructions {
+            // A far call (`9a`) or far jump (`ea`) with its inline 4-byte
+            // pointer: the pointer begins one byte into the instruction.
+            let bytes = record.bytes.as_str();
+            if record.size != 5 || !(bytes.starts_with("9a") || bytes.starts_with("ea")) {
+                continue;
+            }
+            let pointer = record.address + 1;
+            let Some(target) = relocations.get(&pointer) else {
+                continue;
+            };
+            record.pe_import = Some(Box::new(ne_relocation_transfer(pointer, target)));
+        }
+    }
+}
+
+/// The import-transfer record for an NE relocation: an internal target keeps
+/// an empty library (the decompiler resolves it as a direct address), an
+/// import keeps its module name and function name or ordinal.
+fn ne_relocation_transfer(pointer: u64, target: &crate::ne::NeRelocation) -> PeImportTransfer {
+    let (slot_address, library, name, ordinal) = match target {
+        crate::ne::NeRelocation::Internal { address } => (*address, String::new(), None, None),
+        crate::ne::NeRelocation::Import {
+            library,
+            name,
+            ordinal,
+        } => (pointer, library.clone(), name.clone(), *ordinal),
+    };
+    PeImportTransfer {
+        use_site: pe_import_calls::PeImportUse {
+            slot_address: pointer,
+            load_address: pointer - 1,
+            setup_address: None,
+        },
+        target: crate::pe_metadata::PeImportTarget {
+            slot_address,
+            iat_file_offset: 0,
+            descriptor_file_offset: 0,
+            lookup_file_offset: 0,
+            library: crate::pe_metadata::PeString {
+                text: library,
+                file_offset: 0,
+            },
+            name: name.map(|text| crate::pe_metadata::PeString {
+                text,
+                file_offset: 0,
+            }),
+            ordinal,
+            table: crate::pe_metadata::PeImportTable::Ordinary,
+        },
     }
 }
 
@@ -5465,7 +5548,7 @@ fn after_call(
         }
         let rest = bytes.get(offset as usize..)?;
         match isa {
-            InstructionSet::X86 | InstructionSet::X86_32 => {
+            InstructionSet::X86 | InstructionSet::X86_32 | InstructionSet::X86_16 => {
                 let DecodedInstruction::X86(instruction) =
                     InstructionDecoder::new(isa, rest, cursor).decode()
                 else {
@@ -5804,7 +5887,7 @@ fn examine_no_return(
                 // UD2 and INT 29h (__fastfail) on x86; UDF and BRK #1 on
                 // AArch64. A breakpoint can be continued and proves nothing.
                 "trap" => match isa {
-                    InstructionSet::X86 | InstructionSet::X86_32 => {
+                    InstructionSet::X86 | InstructionSet::X86_32 | InstructionSet::X86_16 => {
                         matches!(&*record.bytes.as_str(), "0f0b" | "cd29")
                     }
                     InstructionSet::Aarch64 => {
@@ -6672,7 +6755,10 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_TEXT: bool>(
                 let current = decoder.ip();
                 // Refresh the buffer before decoding a potentially split instruction.
                 if bytes.len() - position < max_instruction_bytes
-                    && ((!matches!(isa, InstructionSet::X86_32 | InstructionSet::Arm32(_)))
+                    && ((!matches!(
+                        isa,
+                        InstructionSet::X86_32 | InstructionSet::X86_16 | InstructionSet::Arm32(_)
+                    ))
                         || position != 0)
                     && current
                         .checked_add(max_instruction_bytes as u64 - 1)
@@ -7164,6 +7250,15 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_TEXT: bool>(
                     && next < current
                 {
                     // The next instruction is in a different code window after EIP wraps.
+                    if leaders.insert(next) {
+                        queue.push_back(next);
+                    }
+                    stop_path = true;
+                    break;
+                }
+                if isa == InstructionSet::X86_16 && (next >> 16) != (current >> 16) {
+                    // A 16-bit fall-through leaves its segment's 64 KiB
+                    // window: the next segment is a separate code window.
                     if leaders.insert(next) {
                         queue.push_back(next);
                     }

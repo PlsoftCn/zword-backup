@@ -34,6 +34,8 @@ mod arm32_ir;
 mod mips_delay;
 #[path = "x86_32_ir.rs"]
 mod x86_32_ir;
+#[path = "x86_16_ir.rs"]
+mod x86_16_ir;
 #[path = "x86_byte_order.rs"]
 mod x86_byte_order;
 #[path = "x86_core.rs"]
@@ -4506,6 +4508,13 @@ fn lift_function_with_layers(
                             lifted.effects = vec![Effect::X86System { op }];
                         }
                         lifted
+                    } else if graph.architecture == "i386"
+                        && graph.format == "ne"
+                    {
+                        // A 16-bit NE module: the real-addressed 16-bit
+                        // decoder over the segment-linearized address
+                        // space.
+                        x86_16_ir::lift_record(record, schema_version)
                     } else if graph.architecture == "i386"
                         && matches!(graph.format.as_str(), "elf" | "pe" | crate::xbe::FORMAT)
                         && schema_version >= I386_IR_SCHEMA_VERSION

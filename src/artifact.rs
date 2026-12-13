@@ -957,8 +957,11 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
                 }
             }
         }
-        ArtifactKind::Elf | ArtifactKind::Pe | ArtifactKind::MachO | ArtifactKind::PsxExe
-            if fat.is_none() && image_status.is_none() =>
+        ArtifactKind::Elf
+        | ArtifactKind::Pe
+        | ArtifactKind::Ne
+        | ArtifactKind::MachO
+        | ArtifactKind::PsxExe if fat.is_none() && image_status.is_none() =>
         {
             match Image::open(path) {
                 Ok(image) => {
@@ -1165,7 +1168,11 @@ pub fn inspect_page(path: &Path, offset: usize, limit: usize) -> Result<Artifact
             match crate::pe_header::legacy::probe(&mut file)? {
                 Some((format, lfanew)) => {
                     let legacy = crate::pe_header::legacy::read(&mut file, format, lfanew)?;
-                    image_status = Some(ImageUnavailable::unsupported(legacy.reason.to_owned()));
+                    // NE code is decoded now; LE and LX are still unsupported.
+                    if format != crate::pe_header::legacy::LegacyFormat::Ne {
+                        image_status =
+                            Some(ImageUnavailable::unsupported(legacy.reason.to_owned()));
+                    }
                     Some(legacy)
                 }
                 None => None,
