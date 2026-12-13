@@ -38,6 +38,13 @@
 #   PGO_CANDIDATES  candidates of the zword self-sweep (default 4000)
 #   PGO_JOBS        cargo -j (default: cargo's)
 #   PGO_CHECK       1 (default) compares plain and PGO rows on the fixtures; 0 skips it
+#   PGO_LINKER_PROBE  1 (default) test-links a hello-world with the toolchain's default linker
+#                   before building. The bundled rust-lld segfaults under some linker drivers
+#                   (GCC 15 collect2 hands it the LTO plugin protocol it crashes on), so when
+#                   the probe fails the build falls back to the system linker with
+#                   -Clinker-features=-lld, and symbol ordering is skipped when the effective
+#                   linker does not accept --symbol-ordering-file (lld and gold do; bfd does
+#                   not). 0 disables both probes and keeps the previous unconditional behavior.
 #   PGO_FEATURES    cargo features of every build, for example mimalloc, or bench-switches
 #                   for a benchmark build that reads the ZWORD_BENCH_* switches (default
 #                   none; release builds set none)
@@ -95,6 +102,30 @@ if [ "$exe" = .exe ] && [ "${MSYS2_ENV_CONV_EXCL:-}" != '*' ]; then
   export MSYS2_ENV_CONV_EXCL="${MSYS2_ENV_CONV_EXCL:+$MSYS2_ENV_CONV_EXCL;}CARGO_ENCODED_RUSTFLAGS"
 fi
 
+# Probe the linker before building anything (see the Environment note above).
+symbol_order=1
+if [ "${PGO_LINKER_PROBE:-1}" = 1 ]; then
+  probe_dir=$(mktemp -d)
+  printf 'fn main() {}\n' > "$probe_dir/probe.rs"
+  probe_flags=()
+  [ -n "$base_flags" ] && IFS=$'\x1f' read -r -a probe_flags <<< "$base_flags"
+  if ! rustc --target "$target" "${probe_flags[@]+"${probe_flags[@]}"}" -C lto=fat -C codegen-units=1 \
+    -o "$probe_dir/probe-default" "$probe_dir/probe.rs" >/dev/null 2>&1; then
+    echo "pgo-build.sh: the default linker failed a test link; using the system linker (-Clinker-features=-lld)" >&2
+    base_flags="${base_flags:+$base_flags$flag_separator}-Clinker-features=-lld"
+    probe_flags=()
+    [ -n "$base_flags" ] && IFS=$'\x1f' read -r -a probe_flags <<< "$base_flags"
+  fi
+  : > "$probe_dir/probe.order"
+  if ! rustc --target "$target" "${probe_flags[@]+"${probe_flags[@]}"}" \
+    -Clink-arg=-Xlinker "-Clink-arg=--symbol-ordering-file=$probe_dir/probe.order" \
+    -o "$probe_dir/probe-order" "$probe_dir/probe.rs" >/dev/null 2>&1; then
+    echo "pgo-build.sh: the linker does not accept --symbol-ordering-file; skipping symbol ordering" >&2
+    symbol_order=0
+  fi
+  rm -rf "$probe_dir"
+fi
+
 order_file=""
 order_digest=""
 cargo_build() {
@@ -103,7 +134,7 @@ cargo_build() {
   if [ -n "$phase_flag" ]; then
     flags="${flags:+$flags$flag_separator}$phase_flag"
   fi
-  if [ -n "$order_file" ] && [ "$phase_flag" = "-Cprofile-use=$work/zword.profdata" ]; then
+  if [ -n "$order_file" ] && [ "$symbol_order" = 1 ] && [ "$phase_flag" = "-Cprofile-use=$work/zword.profdata" ]; then
     # LTO inlines or removes many functions named by the instrumented build.
     flags+="$flag_separator-Clink-arg=-Xlinker$flag_separator-Clink-arg=--symbol-ordering-file=$order_file"
     flags+="$flag_separator-Clink-arg=-Wl,--no-warn-symbol-ordering"

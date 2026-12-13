@@ -179,6 +179,8 @@ The commit comes, in this order, from the `ZWORD_BUILD_COMMIT` environment varia
 
 Install a C toolchain if you do not have one (`sudo apt install build-essential` on Debian and Ubuntu, `sudo dnf install gcc` on Fedora). The release binaries link dynamically against glibc; build on the oldest distribution you need to support.
 
+If a link step dies with `collect2: fatal error: ld terminated with signal 11 [Segmentation fault]`, the Rust toolchain's bundled `rust-lld` is crashing under the system linker driver (seen with GCC 15 `collect2`, which hands it the LTO plugin protocol it does not handle). Build with the system linker: `RUSTFLAGS=-Clinker-features=-lld cargo build --profile dist --locked`. `scripts/pgo-build.sh` probes for this and falls back on its own.
+
 For a distribution whose glibc is older than the one you build on (CentOS 7 has glibc 2.17), build static musl executables instead. They need no C library on the target system. Rust links them with its own copy of musl, and with no C code in the default build, no musl C compiler is needed:
 
 ```sh

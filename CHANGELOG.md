@@ -6,6 +6,10 @@
 
 - **16-bit NE binaries.** Windows 3.x and OS/2 1.x NE modules open as an image and decompile to pseudocode through the native pipeline, the same path as 64-bit PE. The header's `CS:IP` entry and the segment table linearize to `(segment << 16) | offset` addresses. Relocation records resolve patched far calls and jumps to internal targets or named imports, printed as `MODULE!Name` or `MODULE.ordinal`, and relocation-patched data far pointers appear as data references in xrefs. The standalone header dump remains as the `decode_ne` example. LE and LX stay unsupported. See the [16-bit NE notes](docs/ne-16bit.md).
 
+### Fixed
+
+- **PGO release build on machines where the bundled `rust-lld` segfaults.** `scripts/pgo-build.sh` test-links before building. When the toolchain's default linker fails — observed with GCC 15's `collect2`, which passes the LTO plugin protocol rust-lld crashes on; GCC 13 and earlier link without issue — the build falls back to the system linker (`-Clinker-features=-lld`) and skips `--symbol-ordering-file` when the effective linker does not accept it. `PGO_LINKER_PROBE=0` restores the previous unconditional behavior. `docs/install.md` documents the same workaround for plain builds.
+
 ## 0.2.2 · 2026-12-13
 
 Zword adds a [desktop preview](gui/README.md), shared local MCP sessions and a read-only inspector for 64-bit IDA databases. This release improves whole-binary analysis of Apple Silicon programs, Windows x64 images and ARM firmware. It also reads more PDB symbols and shows more .NET metadata in CIL pseudocode. See the [engineering notes](docs/engineering-notes-0.2.2.md) for the analysis rules and their limits.
