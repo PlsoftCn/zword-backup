@@ -54,8 +54,21 @@ Add support for decoding 16-bit NE (New Executable) format binaries from Windows
 3. Possibly `src/arm32.rs` or similar - Check for 16-bit x86 support
 4. `src/artifact.rs` - Update artifact handling if needed
 
+## Research Findings
+
+### 16-bit x86 Support
+- **Current state**: zword uses `iced_x86` for x86 decoding
+- **iced_x86 capabilities**: Supports 16-bit, 32-bit, and 64-bit modes
+- **Current usage**: Only 64-bit mode is used (`Decoder::new(64, ...)`)
+- **Solution**: Can use `Decoder::new(16, ...)` for NE binaries
+
+### Key Files Identified
+- `src/x86_core.rs` - Core x86-64 lifting (may need 16-bit variant)
+- `src/analysis.rs` - Uses `InstructionDecoder` for instruction decoding
+- iced_x86 documentation confirms 16-bit mode support
+
 ## Research Questions
-1. Does zword already have 16-bit x86 instruction decoding?
+1. ~~Does zword already have 16-bit x86 instruction decoding?~~ **Answer: Not yet, but iced_x86 supports it**
 2. How should NE segments be mapped to the Image structure?
 3. What's the entry point convention for NE binaries?
 
