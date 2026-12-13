@@ -303,7 +303,15 @@ impl Pe {
             let rva = u64::from(dword(&section, 12));
             let raw_size = u64::from(dword(&section, 16));
             let file_start = u64::from(dword(&section, 20));
-            let size = virtual_size.max(raw_size);
+            // The loader maps VirtualSize bytes (SizeOfRawData when it is
+            // zero) and no file bytes past them: raw data longer than the
+            // section (a dumped image) does not overlap the next one.
+            let size = if virtual_size == 0 {
+                raw_size
+            } else {
+                virtual_size
+            };
+            let raw_size = raw_size.min(size);
             if size == 0 {
                 continue;
             }
@@ -830,6 +838,26 @@ mod delay_tests {
             assert_eq!(page.status, "malformed");
             assert!(page.records.is_empty());
             assert!(page.diagnostic.unwrap().contains("reserved"));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn raw_data_past_virtual_size_does_not_overlap_the_next_section() -> Result<()> {
+        // A dumped image: the first section's raw data (0x600) runs past
+        // its VirtualSize (0x500) into the RVA of a second section.
+        let mut bytes = fixture(true, false);
+        bytes.resize(0x800, 0);
+        bytes[0x86] = 2;
+        let sections = 0x98 + 112 + 16 * 8;
+        put32(&mut bytes, sections + 16, 0x600);
+        for (field, value) in [(8, 0x100), (12, 0x1500)] {
+            put32(&mut bytes, sections + 40 + field, value);
+        }
+        pages(&bytes, "dumped", |path| {
+            let page = delay_imports(path, 0, 1)?;
+            assert_eq!(page.status, "complete");
+            assert_eq!(page.records[0].library.text, "demo.dll");
             Ok(())
         })
     }

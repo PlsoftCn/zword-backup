@@ -119,7 +119,13 @@ fn parse_image<'data, Headers: ImageNtHeaders>(
         let virtual_size = u64::from(section.virtual_size.get(endian));
         let raw_start = u64::from(section.pointer_to_raw_data.get(endian));
         let raw_size = u64::from(section.size_of_raw_data.get(endian));
-        let mapped_size = virtual_size.max(raw_size);
+        // Mapped as by the loader: see `pe_metadata`.
+        let mapped_size = if virtual_size == 0 {
+            raw_size
+        } else {
+            virtual_size
+        };
+        let raw_size = raw_size.min(mapped_size);
         if mapped_size == 0 {
             continue;
         }
