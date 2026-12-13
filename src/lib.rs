@@ -289,5 +289,7 @@ mod mips64;
 mod mips64_ir;
 // Library function signatures (batch 10b, libsig track).
 pub mod libsig;
+// 16-bit NE (New Executable) format for Windows 3.x and OS/2 1.x.
+pub mod ne;
 // Text inside long string runs (batch 12, losses track).
 pub mod string_runs;
