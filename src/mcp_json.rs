@@ -65,7 +65,8 @@ pub fn encode_addresses(value: &mut Value) {
                     "successors"
                     | "call_targets"
                     | "definition_addresses"
-                    | "calculation_addresses" => {
+                    | "calculation_addresses"
+                    | "extra_guard_addresses" => {
                         if let Value::Array(addresses) = field {
                             addresses.iter_mut().for_each(encode_address);
                         }

@@ -566,9 +566,30 @@ pub(crate) fn sites(ir: &FunctionIr, convention: FloatConvention) -> Sites {
 
 /// [`sites`] over an analysis already computed with [`Sites::NONE`].
 pub(crate) fn sites_from(entries: &[Hidden]) -> Sites {
+    collect_sites(entries, false)
+}
+
+/// System V can forward leading arguments when the caller locally sets
+/// another slot of the same call. The caller filters those sites.
+pub(super) fn collect_sites(entries: &[Hidden], forward: bool) -> Sites {
     let mut sites = Sites::default();
     for entry in entries {
-        sites.insert(entry);
+        if entry.origins == WRITTEN || entry.kind == IssueKind::FloatReturnNotRendered {
+            sites.insert(entry);
+        }
+    }
+    if forward {
+        // Only a higher slot set locally justifies a forwarded prefix.
+        // At a join, a possible write to XMM0 on one path alone cannot
+        // turn an untouched XMM0 on another path into a parameter.
+        for entry in entries {
+            if entry.kind == IssueKind::FloatCallArgumentNotRendered
+                && entry.origins != WRITTEN
+                && u16::from(sites.shown(entry.site)) >> (entry.register + 1) != 0
+            {
+                sites.insert(entry);
+            }
+        }
     }
     for (address, read) in &sites.spare {
         if let Some(unread) = sites.arguments.get_mut(address) {
@@ -583,9 +604,12 @@ pub(crate) fn sites_from(entries: &[Hidden]) -> Sites {
 /// convention's floating-point value reaches unshown. Semantic row 83
 /// renders those values where the positional argument rule does not hold.
 pub(crate) fn return_sites_from(entries: &[Hidden]) -> Sites {
-    let mut sites = sites_from(entries);
-    sites.arguments.clear();
-    sites.spare.clear();
+    let mut sites = Sites::default();
+    for entry in entries {
+        if entry.kind == IssueKind::FloatReturnNotRendered {
+            sites.returns.insert(entry.site);
+        }
+    }
     sites
 }
 
@@ -807,9 +831,10 @@ pub(crate) fn excuse(
     kept: &[Hidden],
     float_parameter: bool,
     callees: &dyn CalleeSource,
-    explicit_call_arguments: bool,
-    call_boundaries: bool,
+    profile: &super::profile::SemanticProfile,
 ) {
+    let call_boundaries = profile.has_call_boundaries();
+    let explicit_call_arguments = profile.has_explicit_call_arguments();
     let untouched = |entry: &Hidden| entry.origins & WRITTEN == 0 && !entry.read;
     if !matches!(
         convention,
@@ -853,7 +878,23 @@ pub(crate) fn excuse(
     let mut unread = None;
     let mut excused = |entry: &Hidden| {
         if entry.kind == IssueKind::FloatCallArgumentNotRendered
-            && call_at(entry.site).is_some_and(|call| integer_prototype(function, call, callees))
+            && call_at(entry.site).is_some_and(|call| {
+                // A preserved register can still be an argument. Require a closed
+                // proof that no floating-point live-in is read by this callee.
+                integer_prototype(function, call, callees)
+                    || (profile.has_strict_callee_proofs()
+                        && profile.has_valid_c()
+                        && convention == FloatConvention::SysVAmd64
+                        && call.import.is_none()
+                        && call.slot.is_none()
+                        && call.convention == Some(CallConvention::SysvAmd64)
+                        && call
+                            .target
+                            .and_then(|address| {
+                                callees.callee_arity(address, CallConvention::SysvAmd64)
+                            })
+                            .is_some_and(|arity| arity.exact_extended))
+            })
         {
             return true;
         }
@@ -2217,7 +2258,6 @@ mod tests {
             .is_empty()
         );
     }
-
     #[test]
     fn an_unmodeled_instruction_that_writes_xmm0_is_reported_too() {
         // vaddsd xmm0, xmm0, xmm1; ret: opaque under schema 48, and its

@@ -41,9 +41,11 @@
 //! `callers`). A function the image's own name tables give a documented
 //! prototype keeps it.
 
-use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Mutex;
+
+use crate::fast_hash::{FastHashMap, FastHashSet};
+use std::collections::{HashMap, HashSet};
 
 use iced_x86::{
     Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess,
@@ -1298,7 +1300,7 @@ impl CallerIndex {
         for (_, next) in sites.iter() {
             let call = next - 5;
             let mut factory = InstructionInfoFactory::new();
-            let mut callees = HashMap::new();
+            let mut callees = FastHashMap::default();
             let mut returns = Vec::new();
             let outcome = self.walk_handing_on(next, &mut factory, &mut callees, &mut returns)?;
             float_handed_on |= outcome.float_handed_on;
@@ -1602,7 +1604,7 @@ impl CallerIndex {
     /// follow is a read.
     pub fn after_call(&self, next: u64) -> Option<Outcome> {
         let mut factory = InstructionInfoFactory::new();
-        let mut callees = HashMap::new();
+        let mut callees = FastHashMap::default();
         self.walk(
             next,
             LIVE_ALL,
@@ -1620,7 +1622,7 @@ impl CallerIndex {
         &self,
         next: u64,
         factory: &mut InstructionInfoFactory,
-        callees: &mut HashMap<u64, Option<bool>>,
+        callees: &mut FastHashMap<u64, Option<bool>>,
         returns: &mut Vec<u64>,
     ) -> Option<Outcome> {
         self.walk(
@@ -1650,11 +1652,11 @@ impl CallerIndex {
         mode: Mode,
         depth: usize,
         factory: &mut InstructionInfoFactory,
-        callees: &mut HashMap<u64, Option<bool>>,
+        callees: &mut FastHashMap<u64, Option<bool>>,
         mut handing_on: Option<&mut Vec<u64>>,
     ) -> Option<Outcome> {
         let mut outcome = Outcome::default();
-        let mut seen: HashSet<(u64, u8)> = HashSet::new();
+        let mut seen: FastHashSet<(u64, u8)> = FastHashSet::default();
         let mut work: Vec<(u64, u8)> = vec![(start, live)];
         let mut steps = 0usize;
         while let Some((mut address, mut live)) = work.pop() {
@@ -2343,7 +2345,7 @@ pub(crate) fn forget_unread_result(
         return None;
     }
     // A jump to the entry must be the function's own.
-    let own: HashSet<u64> = function.insns.iter().map(|insn| insn.address).collect();
+    let own: FastHashSet<u64> = function.insns.iter().map(|insn| insn.address).collect();
     if !unread.jumps.iter().all(|jump| own.contains(jump)) {
         return None;
     }

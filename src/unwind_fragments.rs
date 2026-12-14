@@ -57,10 +57,15 @@ pub(crate) fn facts(
         let Some(cie_address) = cie_of(&bytes, fde) else {
             continue;
         };
-        let cie = cies
-            .entry(cie_address)
-            .or_insert_with(|| read(cie_address, ENTRY_BYTES).and_then(|bytes| parse_cie(&bytes)))
-            .clone();
+        let cie = if let Some(cached) = cies.get(&cie_address) {
+            cached.clone()
+        } else {
+            let parsed = read(cie_address, ENTRY_BYTES).and_then(|bytes| parse_cie(&bytes));
+            if cies.len() < MAX_CIE_CACHE {
+                cies.insert(cie_address, parsed.clone());
+            }
+            parsed
+        };
         let Some(cie) = cie else {
             continue;
         };
@@ -85,6 +90,203 @@ pub(crate) fn facts(
         }
     }
     found
+}
+
+/// Maximum number of distinct CIE entries cached during `.eh_frame` FDE range
+/// scanning, bounding memory on hostile inputs with thousands of fake CIEs.
+const MAX_CIE_CACHE: usize = 65_536;
+
+/// Architecture-neutral extraction of `(start, address_range)` pairs from
+/// `.eh_frame` FDEs for `rows` (`(function_start, fde_address)`). Every row's
+/// start address is preserved even when its CIE or FDE cannot be decoded,
+/// returning `None` for the size in that case.
+pub(crate) fn fde_ranges(
+    rows: &[(u64, u64)],
+    ptr_bytes: usize,
+    mut read_into: impl FnMut(u64, &mut [u8]) -> Option<usize>,
+) -> Vec<(u64, Option<u64>)> {
+    let mut cies: crate::fast_hash::FastHashMap<u64, Option<u8>> =
+        crate::fast_hash::FastHashMap::default();
+    let mut out = Vec::with_capacity(rows.len());
+    let mut fde_buf = [0u8; 32];
+    let mut cie_buf = [0u8; ENTRY_BYTES];
+    for &(start, fde) in rows {
+        let mut size = None;
+        if let Some(fde_len) = read_into(fde, &mut fde_buf) {
+            let fde_slice = &fde_buf[..fde_len];
+            if let Some(cie_address) = cie_of(fde_slice, fde) {
+                let encoding = if let Some(&cached) = cies.get(&cie_address) {
+                    cached
+                } else {
+                    let parsed = read_into(cie_address, &mut cie_buf)
+                        .and_then(|n| parse_cie_range_encoding(&cie_buf[..n], ptr_bytes));
+                    if cies.len() < MAX_CIE_CACHE {
+                        cies.insert(cie_address, parsed);
+                    }
+                    parsed
+                };
+                if let Some(encoding) = encoding
+                    && let Some((begin, range)) =
+                        parse_fde_range(fde_slice, fde, encoding, ptr_bytes)
+                    && begin == start
+                    && range > 0
+                {
+                    size = Some(range);
+                }
+            }
+        }
+        out.push((start, size));
+    }
+    out
+}
+
+/// Parse only the pointer encoding of a CIE, independent of target ABI
+/// (supports x86-64, AArch64, RISC-V and 32-bit targets, CIE v1/v3/v4, and
+/// `z`/`R`/`L`/`P`/`S`/`B`/`G` augmentations).
+fn parse_cie_range_encoding(bytes: &[u8], ptr_bytes: usize) -> Option<u8> {
+    let mut cursor = Cursor { bytes, at: 0 };
+    let length = cursor.u32()?;
+    if length == 0 || length == u32::MAX {
+        return None;
+    }
+    let end = 4usize.checked_add(length as usize)?.min(bytes.len());
+    cursor.bytes = &bytes[..end];
+    if cursor.u32()? != 0 {
+        return None;
+    }
+    let version = cursor.u8()?;
+    if !matches!(version, 1 | 3 | 4) {
+        return None;
+    }
+    let mut augmentation = [0u8; 16];
+    let mut aug_len = 0usize;
+    loop {
+        match cursor.u8()? {
+            0 => break,
+            byte => {
+                if aug_len >= augmentation.len() {
+                    return None;
+                }
+                augmentation[aug_len] = byte;
+                aug_len += 1;
+            }
+        }
+    }
+    let aug = &augmentation[..aug_len];
+    if version == 4 {
+        let addr_size = cursor.u8()? as usize;
+        if addr_size != ptr_bytes {
+            return None;
+        }
+        let _segment_size = cursor.u8()?;
+    }
+    let _code_align = cursor.uleb()?;
+    let _data_align = cursor.sleb()?;
+    if version == 1 {
+        let _return_column = cursor.u8()?;
+    } else {
+        let _return_column = cursor.uleb()?;
+    }
+    let mut pointer_encoding = 0u8;
+    if aug.first() == Some(&b'z') {
+        let data_end = cursor.uleb_span()?;
+        let mut aug_cursor = Cursor {
+            bytes: cursor.bytes.get(..data_end)?,
+            at: cursor.at,
+        };
+        for &letter in &aug[1..] {
+            match letter {
+                b'R' => pointer_encoding = aug_cursor.u8()?,
+                b'L' => {
+                    let _ = aug_cursor.u8()?;
+                }
+                b'P' => {
+                    let enc = aug_cursor.u8()?;
+                    aug_cursor.skip(pointer_size_for(enc, ptr_bytes)?)?;
+                }
+                b'S' | b'B' | b'G' => {}
+                _ => return None,
+            }
+        }
+    } else if !aug.is_empty() {
+        return None;
+    }
+    Some(pointer_encoding)
+}
+
+fn pointer_size_for(encoding: u8, ptr_bytes: usize) -> Option<usize> {
+    if encoding == 0xff {
+        return None;
+    }
+    match encoding & 0x0f {
+        0x00 => Some(ptr_bytes),
+        0x02 | 0x0a => Some(2),
+        0x03 | 0x0b => Some(4),
+        0x04 | 0x0c => Some(8),
+        _ => None,
+    }
+}
+
+fn parse_fde_range(
+    bytes: &[u8],
+    address: u64,
+    encoding: u8,
+    ptr_bytes: usize,
+) -> Option<(u64, u64)> {
+    // Reject indirect pointer encodings (DW_EH_PE_indirect = 0x80).
+    if encoding & 0x80 != 0 {
+        return None;
+    }
+    let mut cursor = Cursor { bytes, at: 0 };
+    let length = cursor.u32()?;
+    if length == 0 || length == u32::MAX {
+        return None;
+    }
+    let end = 4usize.checked_add(length as usize)?.min(bytes.len());
+    cursor.bytes = &bytes[..end];
+    if cursor.u32()? == 0 {
+        return None;
+    }
+    let field = address.checked_add(cursor.at as u64)?;
+    let size = pointer_size_for(encoding, ptr_bytes)?;
+    let raw = cursor.bytes.get(cursor.at..cursor.at.checked_add(size)?)?;
+    let value: i64 = match (encoding & 0x0f, size) {
+        (0x02, 2) => i64::from(u16::from_le_bytes(raw.try_into().ok()?)),
+        (0x0a, 2) => i64::from(i16::from_le_bytes(raw.try_into().ok()?)),
+        (0x03, 4) => i64::from(u32::from_le_bytes(raw.try_into().ok()?)),
+        (0x0b, 4) => i64::from(i32::from_le_bytes(raw.try_into().ok()?)),
+        (0x00, 4) => {
+            if encoding & 0x70 == 0x10 {
+                // DW_EH_PE_pcrel | DW_EH_PE_absptr on 32-bit targets is a signed
+                // 32-bit PC-relative offset.
+                i64::from(i32::from_le_bytes(raw.try_into().ok()?))
+            } else {
+                i64::from(u32::from_le_bytes(raw.try_into().ok()?))
+            }
+        }
+        (0x00 | 0x04 | 0x0c, 8) => i64::from_le_bytes(raw.try_into().ok()?),
+        _ => return None,
+    };
+    cursor.skip(size)?;
+    let begin = match encoding & 0x70 {
+        0x00 => value as u64,
+        0x10 => {
+            if ptr_bytes == 4 {
+                u64::from((field as u32).wrapping_add(value as u32))
+            } else {
+                field.wrapping_add_signed(value)
+            }
+        }
+        _ => return None,
+    };
+    let raw = cursor.bytes.get(cursor.at..cursor.at.checked_add(size)?)?;
+    let range = match size {
+        2 => u64::from(u16::from_le_bytes(raw.try_into().ok()?)),
+        4 => u64::from(u32::from_le_bytes(raw.try_into().ok()?)),
+        8 => u64::from_le_bytes(raw.try_into().ok()?),
+        _ => return None,
+    };
+    Some((begin, range))
 }
 
 /// The parts of an FDE this module reads.
@@ -252,11 +454,12 @@ impl Cursor<'_> {
     }
 
     /// An unsigned LEB128 length, and the position that many bytes on. None
-    /// when the length does not fit the address space: a wrapped end would
-    /// be a position inside the record.
+    /// when the length does not fit the address space or runs past `bytes`:
+    /// a wrapped or out-of-bounds end must never slice out of bounds.
     fn uleb_span(&mut self) -> Option<usize> {
         let length = usize::try_from(self.uleb()?).ok()?;
-        self.at.checked_add(length)
+        let end = self.at.checked_add(length)?;
+        (end <= self.bytes.len()).then_some(end)
     }
 
     fn skip(&mut self, count: usize) -> Option<()> {
@@ -295,7 +498,9 @@ fn parse_cie_of(bytes: &[u8], x86_64_frame: bool) -> Option<Cie> {
     if length == 0 || length == u32::MAX || cursor.u32()? != 0 {
         return None;
     }
-    let end = 4 + length as usize;
+    let end = 4_usize.checked_add(length as usize)?;
+    let bounded_end = end.min(bytes.len());
+    cursor.bytes = &bytes[..bounded_end];
     let version = cursor.u8()?;
     if !matches!(version, 1 | 3) {
         return None;
@@ -322,13 +527,20 @@ fn parse_cie_of(bytes: &[u8], x86_64_frame: bool) -> Option<Cie> {
     let has_length = augmentation.first() == Some(&b'z');
     if has_length {
         let data_end = cursor.uleb_span()?;
+        if data_end > bounded_end {
+            return None;
+        }
+        let mut aug = Cursor {
+            bytes: &bytes[..data_end],
+            at: cursor.at,
+        };
         for &letter in &augmentation[1..] {
             match letter {
-                b'R' => pointer_encoding = cursor.u8()?,
-                b'L' => lsda_encoding = Some(cursor.u8()?),
+                b'R' => pointer_encoding = aug.u8()?,
+                b'L' => lsda_encoding = Some(aug.u8()?),
                 b'P' => {
-                    let encoding = cursor.u8()?;
-                    cursor.skip(pointer_size(encoding)?)?;
+                    let encoding = aug.u8()?;
+                    aug.skip(pointer_size(encoding)?)?;
                 }
                 b'S' => {}
                 b'B' | b'G' if !x86_64_frame => {}
@@ -372,13 +584,21 @@ fn pointer_size(encoding: u8) -> Option<usize> {
 /// The FDE at `address`, read under its CIE.
 fn parse_fde(bytes: &[u8], address: u64, cie: &Cie) -> Option<Fde> {
     let mut cursor = Cursor { bytes, at: 0 };
-    let length = cursor.u32()? as usize;
+    let length = cursor.u32()?;
+    if length == 0 || length == u32::MAX {
+        return None;
+    }
     cursor.u32()?;
-    let end = 4 + length;
+    let end = 4_usize.checked_add(length as usize)?;
+    let bounded_end = end.min(bytes.len());
+    cursor.bytes = &bytes[..bounded_end];
     let encoding = cie.pointer_encoding;
+    if encoding & 0x80 != 0 {
+        return None;
+    }
     let field = address.checked_add(cursor.at as u64)?;
     let size = pointer_size(encoding)?;
-    let raw = bytes.get(cursor.at..cursor.at.checked_add(size)?)?;
+    let raw = cursor.bytes.get(cursor.at..cursor.at.checked_add(size)?)?;
     let value: i64 = match encoding & 0x0f {
         0x03 => i64::from(u32::from_le_bytes(raw.try_into().ok()?)),
         0x0b => i64::from(i32::from_le_bytes(raw.try_into().ok()?)),
@@ -388,10 +608,10 @@ fn parse_fde(bytes: &[u8], address: u64, cie: &Cie) -> Option<Fde> {
     cursor.skip(size)?;
     let begin = match encoding & 0x70 {
         0x00 => value as u64,
-        0x10 => field.checked_add_signed(value)?,
+        0x10 => field.wrapping_add_signed(value),
         _ => return None,
     };
-    let raw = bytes.get(cursor.at..cursor.at.checked_add(size)?)?;
+    let raw = cursor.bytes.get(cursor.at..cursor.at.checked_add(size)?)?;
     let range = match encoding & 0x0f {
         0x03 | 0x0b => u64::from(u32::from_le_bytes(raw.try_into().ok()?)),
         _ => u64::from_le_bytes(raw.try_into().ok()?),
@@ -401,11 +621,16 @@ fn parse_fde(bytes: &[u8], address: u64, cie: &Cie) -> Option<Fde> {
     let mut lsda_address = None;
     if cie.has_length {
         let data_end = cursor.uleb_span()?;
+        if data_end > bounded_end {
+            return None;
+        }
         if let Some(lsda_encoding) = cie.lsda_encoding
             && lsda_encoding != 0xff
         {
             let width = pointer_size(lsda_encoding)?;
-            let raw = bytes.get(cursor.at..cursor.at.checked_add(width)?)?;
+            let raw = bytes
+                .get(..data_end)?
+                .get(cursor.at..cursor.at.checked_add(width)?)?;
             lsda = raw.iter().any(|&byte| byte != 0);
             if lsda {
                 let field = address.checked_add(cursor.at as u64)?;
@@ -416,14 +641,17 @@ fn parse_fde(bytes: &[u8], address: u64, cie: &Cie) -> Option<Fde> {
     } else if cie.lsda_encoding.is_some() {
         return None;
     }
-    let instructions = cursor.at..end.min(bytes.len());
-    // Keep the graph and caller index of released plans byte-compatible.
-    // In particular the old reader refused a malformed first def_cfa_offset.
+    let instructions = cursor.at..bounded_end;
     let mut legacy_fragment = false;
-    while cursor.at < instructions.end {
-        legacy_fragment = match cursor.u8()? {
-            0x00 => continue,
-            0x01..=0x04 | 0x40..=0x7f => false,
+    while cursor.at < bounded_end {
+        let opcode = cursor.u8()?;
+        legacy_fragment = match opcode {
+            0x00 => continue, // DW_CFA_nop
+            // DW_CFA_advance_loc, DW_CFA_set_loc, DW_CFA_advance_loc1/2/4:
+            // the first rule change, if any, applies after the start.
+            op if op & 0xc0 == 0x40 => false,
+            0x01..=0x04 => false,
+            // A def_cfa_offset that only restates the entry offset.
             0x0e => cursor.uleb()? != 8,
             _ => true,
         };
@@ -627,9 +855,13 @@ pub(crate) fn parse_lsda(
     if !matches!(site_encoding, 0x01 | 0x02 | 0x03 | 0x04 | 0x0b) {
         return Err("unsupported call-site encoding");
     }
-    let table_end = cursor
-        .uleb_span()
+    let table_length = cursor
+        .uleb()
         .ok_or("the call-site table length does not read")?;
+    let table_end = usize::try_from(table_length)
+        .ok()
+        .and_then(|len| cursor.at.checked_add(len))
+        .ok_or(LSDA_BYTE_LIMIT)?;
     if table_end > MAX_LSDA_BYTES {
         return Err(LSDA_BYTE_LIMIT);
     }
@@ -1008,6 +1240,21 @@ mod leb_tests {
             None
         );
         assert_eq!(super::cie_of(&[8, 0, 0, 0, 1, 0, 0, 0], u64::MAX - 1), None);
+
+        // Hostile CIE with 'z' augmentation whose ULEB128 length exceeds the
+        // buffer must return None without panicking.
+        let hostile_cie = [
+            0x20, 0, 0, 0, // declared length = 32
+            0, 0, 0, 0, // CIE ID = 0
+            1, // version = 1
+            b'z', b'R', 0,    // augmentation "zR"
+            1,    // code_align = 1
+            0x78, // data_align = -8
+            16,   // return_column = 16
+            0x7f, // augmentation data length = 127 (> remaining bytes)
+            0x1b, // R encoding
+        ];
+        assert_eq!(super::parse_cie_range_encoding(&hostile_cie, 8), None);
     }
 }
 
@@ -1156,6 +1403,161 @@ mod tests {
             found.without_handlers.into_iter().collect::<Vec<_>>(),
             vec![0x4000, 0x5000, 0x6000]
         );
+    }
+
+    #[test]
+    fn fde_ranges_decodes_aarch64_cie_and_fde_address_range() {
+        // AArch64 CIE: version 1, augmentation "zRB" (B = PAC B-key),
+        // code_align = 4, data_align = -8 (0x78), return_column = 30 (x30),
+        // aug_len = 1, R = 0x1b (pcrel | sdata4).
+        let mut aarch64_cie = Vec::new();
+        aarch64_cie.extend_from_slice(&0u32.to_le_bytes()); // CIE id
+        aarch64_cie.push(1); // version
+        aarch64_cie.extend_from_slice(b"zRB\0");
+        aarch64_cie.push(4); // code alignment factor
+        aarch64_cie.push(0x78); // data alignment factor (-8)
+        aarch64_cie.push(30); // return register x30
+        aarch64_cie.push(1); // augmentation data length
+        aarch64_cie.push(0x1b); // pcrel sdata4
+        let mut framed_cie = (aarch64_cie.len() as u32).to_le_bytes().to_vec();
+        framed_cie.extend(aarch64_cie);
+
+        let cie_at = 0x1000u64;
+        let fde1 = fde(0x1100, cie_at, 0x4000, 0x84, &[]);
+        let fde2 = fde(0x1140, cie_at, 0x4084, 0x3c, &[]);
+        let ranges = fde_ranges(
+            &[(0x4000, 0x1100), (0x4084, 0x1140), (0x5000, 0x9999)],
+            8,
+            |address, dst| {
+                let src = match address {
+                    0x1000 => framed_cie.as_slice(),
+                    0x1100 => fde1.as_slice(),
+                    0x1140 => fde2.as_slice(),
+                    _ => return None,
+                };
+                let n = src.len().min(dst.len());
+                dst[..n].copy_from_slice(&src[..n]);
+                Some(n)
+            },
+        );
+        assert_eq!(
+            ranges,
+            vec![(0x4000, Some(0x84)), (0x4084, Some(0x3c)), (0x5000, None),]
+        );
+    }
+
+    #[test]
+    fn cie_and_fde_parsers_honor_declared_entry_and_augmentation_lengths() {
+        // CIE declaring aug_len = 0 for "zR" with trailing garbage bytes: must
+        // NOT read past `data_end` into trailing bytes.
+        let mut bad_aug_cie = Vec::new();
+        bad_aug_cie.extend_from_slice(&0u32.to_le_bytes()); // CIE id
+        bad_aug_cie.push(1); // version
+        bad_aug_cie.extend_from_slice(b"zR\0");
+        bad_aug_cie.push(1); // code align
+        bad_aug_cie.push(0x78); // data align
+        bad_aug_cie.push(16); // return col
+        bad_aug_cie.push(0); // aug_len = 0 (too short for 'R')
+        bad_aug_cie.push(0x1b); // trailing byte outside augmentation data
+        let mut framed_bad_aug = (bad_aug_cie.len() as u32).to_le_bytes().to_vec();
+        framed_bad_aug.extend(&bad_aug_cie);
+        assert_eq!(parse_cie_range_encoding(&framed_bad_aug, 8), None);
+
+        // CIE whose declared `length` ends before augmentation 'R', followed by
+        // extra bytes in the caller's read buffer: must NOT read past `4 + length`.
+        let mut short_cie = Vec::new();
+        short_cie.extend_from_slice(&0u32.to_le_bytes());
+        short_cie.push(1);
+        short_cie.extend_from_slice(b"zR\0");
+        short_cie.push(1);
+        short_cie.push(0x78);
+        short_cie.push(16);
+        let declared_len = short_cie.len() as u32; // stops before aug_len + 'R'
+        let mut framed_short_cie = declared_len.to_le_bytes().to_vec();
+        framed_short_cie.extend(&short_cie);
+        framed_short_cie.extend_from_slice(&[1, 0x1b]); // adjacent entry bytes
+        assert_eq!(parse_cie_range_encoding(&framed_short_cie, 8), None);
+
+        // FDE whose declared `length` is only 8 bytes (CIE pointer + begin, no range),
+        // followed by trailing bytes in the buffer: must NOT read `range` from trailing bytes.
+        let mut short_fde = Vec::new();
+        short_fde.extend_from_slice(&8u32.to_le_bytes()); // declared length = 8
+        short_fde.extend_from_slice(&0x104u32.to_le_bytes()); // cie_pointer
+        short_fde.extend_from_slice(&0x2ef8i32.to_le_bytes()); // begin (pcrel)
+        short_fde.extend_from_slice(&0x40u32.to_le_bytes()); // trailing bytes past 4+8
+        assert_eq!(parse_fde_range(&short_fde, 0x1100, 0x1b, 8), None);
+
+        // 32-bit ELF `DW_EH_PE_pcrel | DW_EH_PE_absptr` (0x10) with negative
+        // signed 32-bit offset: field at 0x1108 + (-0x108) = 0x1000.
+        let mut pcrel32_fde = Vec::new();
+        pcrel32_fde.extend_from_slice(&12u32.to_le_bytes());
+        pcrel32_fde.extend_from_slice(&0x104u32.to_le_bytes());
+        pcrel32_fde.extend_from_slice(&(-0x108i32).to_le_bytes());
+        pcrel32_fde.extend_from_slice(&0x50u32.to_le_bytes());
+        assert_eq!(
+            parse_fde_range(&pcrel32_fde, 0x1100, 0x10, 4),
+            Some((0x1000, 0x50))
+        );
+
+        // 32-bit ELF `DW_EH_PE_pcrel | DW_EH_PE_udata4` (0x13) wraps modulo 2^32
+        // (field 0x2008 + 0xffff_eff8u32 == 0x1000).
+        let mut pcrel_udata4 = Vec::new();
+        pcrel_udata4.extend_from_slice(&12u32.to_le_bytes());
+        pcrel_udata4.extend_from_slice(&0x104u32.to_le_bytes());
+        pcrel_udata4.extend_from_slice(&0xffff_eff8u32.to_le_bytes());
+        pcrel_udata4.extend_from_slice(&0x40u32.to_le_bytes());
+        assert_eq!(
+            parse_fde_range(&pcrel_udata4, 0x2000, 0x13, 4),
+            Some((0x1000, 0x40))
+        );
+
+        // 64-bit ELF `DW_EH_PE_pcrel | DW_EH_PE_udata8` (0x14) with negative
+        // two's-complement offset (>= 2^63) wraps modulo 2^64 cleanly.
+        let mut pcrel_udata8 = Vec::new();
+        pcrel_udata8.extend_from_slice(&20u32.to_le_bytes());
+        pcrel_udata8.extend_from_slice(&0x104u32.to_le_bytes());
+        pcrel_udata8.extend_from_slice(&((-0x1008i64) as u64).to_le_bytes());
+        pcrel_udata8.extend_from_slice(&0x60u64.to_le_bytes());
+        assert_eq!(
+            parse_fde_range(&pcrel_udata8, 0x2000, 0x14, 8),
+            Some((0x1000, 0x60))
+        );
+
+        // I12: parse_cie / parse_fde reject truncated augmentation, zero length,
+        // and DW_EH_PE_indirect pointers.
+        let bad_cie_z = [
+            14u8, 0, 0, 0, // length = 14
+            0, 0, 0, 0, // CIE id = 0
+            1, // version 1
+            b'z', b'R', 0, // augmentation "zR"
+            1, 0x78, 16, // code_align=1, data_align=-8, ra=16
+            0,  // augmentation data length = 0, but 'R' needs 1 byte!
+            0x1b, 0x0c,
+        ];
+        assert!(parse_cie(&bad_cie_z).is_none());
+
+        let cie_indirect = Cie {
+            pointer_encoding: 0x9b, // DW_EH_PE_indirect | pcrel | sdata4
+            lsda_encoding: None,
+            has_length: false,
+            standard_entry: true,
+            known_entry: true,
+        };
+        let mut fde_buf = Vec::new();
+        fde_buf.extend_from_slice(&12u32.to_le_bytes());
+        fde_buf.extend_from_slice(&0x10u32.to_le_bytes());
+        fde_buf.extend_from_slice(&0x100i32.to_le_bytes());
+        fde_buf.extend_from_slice(&0x20u32.to_le_bytes());
+        assert!(parse_fde(&fde_buf, 0x2000, &cie_indirect).is_none());
+        let zero_len_fde = [0u8; 16];
+        let cie_ok = Cie {
+            pointer_encoding: 0x1b,
+            lsda_encoding: None,
+            has_length: false,
+            standard_entry: true,
+            known_entry: true,
+        };
+        assert!(parse_fde(&zero_len_fde, 0x2000, &cie_ok).is_none());
     }
 
     /// A CIE with an LSDA pointer, as a C++ compiler writes it ("zPLR"),

@@ -1050,6 +1050,7 @@ fn hidden(ch: char) -> bool {
                 | '\u{2060}'..='\u{206f}'
                 | '\u{feff}'
                 | '\u{fff9}'..='\u{fffb}'
+                | '\u{e0000}'..='\u{e007f}'
         )
 }
 
@@ -1081,11 +1082,7 @@ pub(crate) fn quoted(text: &str) -> String {
             }
             ch => out.push(ch),
         }
-        previous = match ch {
-            '/' if previous == '*' => '\0',
-            '*' if previous == '/' => '\0',
-            ch => ch,
-        };
+        previous = ch;
     }
     out.push('"');
     if total > MAX_TEXT_CHARS {

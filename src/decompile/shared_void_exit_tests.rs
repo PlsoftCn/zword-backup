@@ -48,7 +48,7 @@ fn guarded_return(shared: bool) -> FunctionIr {
 
 #[test]
 fn arm_shared_void_exit_folds_only_a_shared_return() {
-    let legacy = profile::before_arm_shared_void_exit();
+    let legacy = profile::with_var_storage(profile::before_arm_shared_void_exit());
     let updated = profile::current();
     let checked = |ir: &FunctionIr, selected| {
         let mut graph = side("elf", "arm");

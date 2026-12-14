@@ -9,9 +9,10 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 
-#[cfg(test)]
-use crate::analysis::analyze_function_with_profile;
-use crate::analysis::{AnalysisProfile, AnalysisStatus, Limits};
+use crate::analysis::{
+    AnalysisProfile, AnalysisScratch, AnalysisStatus, Limits, analyze_function_tracking_limits,
+    analyze_function_with_profile_scratch,
+};
 use crate::arm32::ArmMode;
 use crate::batch_pack::{self, PublicationStep};
 #[cfg(test)]
@@ -22,6 +23,7 @@ use crate::decomp_store::{
 };
 use crate::decompile::callees::{self, SweepCalleeNames};
 use crate::decompile::profile::{self as semantic_profiles, SemanticProfile};
+use crate::decompile::scratch::DecompileScratch;
 use crate::decompile::{DecompilationStatus, pipeline};
 #[cfg(test)]
 use crate::discovery::discover;
@@ -79,8 +81,11 @@ pub use complete::{
 pub use export::{StagedPseudocodeExport, export_pseudocode};
 
 pub const MAX_SWEEP_SLICE_CANDIDATES: usize = sweep_results::MAX_BATCH_ROWS;
-/// Maximum number of result batches that can share a pack and directory barrier.
-const MAX_PACK_GROUP_BATCHES: usize = 4;
+/// Pack group size (in 32-row batch units) for small sweeps (< 1,024 candidates).
+const SMALL_PACK_GROUP_BATCHES: usize = 4;
+/// Maximum number of result batches that can share a pack and directory barrier
+/// on medium and large sweeps, reducing per-group fsyncs by 4x to 10x.
+const MAX_PACK_GROUP_BATCHES: usize = 32;
 pub const MAX_SWEEP_PAGE_ENTRIES: usize = 128;
 const MAX_MANIFEST_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_RESULT_BYTES: u64 = 4096;
@@ -653,11 +658,10 @@ const PE_AARCH64_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-swee
 /// earlier sweeps keep their keys.
 const PE_I386_ABI_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v120");
 /// From v128: new sweeps of PE32 i386 inputs (v120 before), with v120's
-/// graphs (`AnalysisProfile::I386Abi`) and the readable twin of the
-/// dispatcher that also shows a direct call of an import thunk (a function
-/// that is one `jmp dword ptr [slot]` through an import address table slot)
-/// under the import's name and prototype (semantic row 84, IR schema 60,
-/// tester report H6). v120 and earlier sweeps keep their keys and pseudocode.
+/// graphs (`AnalysisProfile::I386Abi`) and IR schema, and the readable twin
+/// of semantic row 84, which shows a direct call of a 32-bit import thunk
+/// under the import's name and prototype. v120 and
+/// earlier sweeps keep their keys.
 const PE_I386_IMPORT_THUNKS_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v128");
 /// From v122: new sweeps of PE32+ x64 inputs (v116 before),
 /// with v116's graphs and the
@@ -682,6 +686,117 @@ const PE_X64_RESOURCE_CALLS_SWEEP_PROFILE: &str = concat!(identity_version!(), "
 /// pseudocode v123 gives it, under new graph ids. v112 to v123 sweeps arrive
 /// as `AnalysisProfile::PrePeUnwindInCode` and keep theirs.
 const PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v124");
+// Historical analysis variants occupy separate keys after the v186 release range.
+/// From v187: new sweeps of PE32+ x64 inputs (v124 before), with v124's graphs
+/// and the readable twin of semantic row 86 (IR schema 50, x86 SIMD and AVX
+/// intrinsics). v124 and earlier sweeps keep theirs.
+const PE_X64_SIMD_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v187");
+/// From v188: new sweeps of little-endian x86-64 ELF inputs (v98 before),
+/// with v98's graphs and the readable twin of semantic row 86 (IR schema 50,
+/// x86 SIMD and AVX intrinsics). v98 sweeps keep theirs.
+const ELF_X64_SIMD_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v188");
+/// From v189: new sweeps of little-endian AArch64 ELF inputs (v106 before),
+/// with `AnalysisProfile::Current` (AArch64 tail jumps and 512-entry jump
+/// tables) and the readable twin of semantic row 80 (IR schema 60, NEON
+/// interleaved and single-lane structure transfers). v106 sweeps keep theirs.
+const ELF_AARCH64_NEON_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v189");
+/// From v190: new sweeps of little-endian x86-64 ELF inputs (v188 before),
+/// with `AnalysisProfile::Current` (unguarded signed 32-bit RIP-relative
+/// jump tables within verified ELF function extents) and the readable twin
+/// of semantic row 86 (IR schema 50, x86 SIMD and AVX intrinsics). v188
+/// sweeps keep theirs.
+const ELF_X64_JUMP_TABLE_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v190");
+/// From v191: new sweeps of little-endian AArch64 ELF inputs (v189 before),
+/// with `AnalysisProfile::Current` (extended AArch64 callee summaries with
+/// `x18`, schema 62 callee lifting, non-recursive `noreturn`/jump-table callee
+/// analysis, and `NoReturn` path filtering) and the readable twin of semantic
+/// row 87 (IR schema 62, `MRS`/`MSR` `FPCR`/`FPSR`/`NZCV` and conservative
+/// `Effect::BoundedOpaque`). v189 sweeps keep theirs.
+const ELF_AARCH64_BOUNDED_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v191");
+/// From v192: new sweeps of PE32+ x86-64 inputs (v187 before), with v187's
+/// graphs and the readable twin of semantic row 88 (IR schema 51, EVEX AVX-512
+/// integer families and basic x87 FPU lifting). v187 sweeps keep theirs.
+const PE_X64_AVX512_X87_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v192");
+/// From v193: new sweeps of little-endian x86-64 ELF inputs (v190 before),
+/// with v190's graphs and the readable twin of semantic row 88 (IR schema 51,
+/// EVEX AVX-512 integer families and basic x87 FPU lifting). v190 sweeps keep
+/// theirs.
+const ELF_X64_AVX512_X87_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v193");
+/// From v194: new sweeps of little-endian AArch64 ELF inputs (v191 before),
+/// with `AnalysisProfile::Current` (v2 ELF AArch64 callee summaries: consumes
+/// `Effect::BoundedOpaque` register sets, summarizes `Partial` graphs with
+/// off-path trap blocks, follows local direct tail jumps `b target`, and raises
+/// nesting/callee caps) and the readable twin of semantic row 87 (IR schema 62).
+/// v191 sweeps arrive as `PreAarch64CalleeEffectsV2` and keep theirs.
+const ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE: &str =
+    concat!(identity_version!(), "+image-sweep-v194");
+/// v195: sweeps of little-endian x86-64 ELF inputs (v193 before, v197
+/// after), with v193's IR schema and semantic profile over graphs made under
+/// what is now `AnalysisProfile::PreStrictTraps`, which proves that a call does not return
+/// when every path of its callee ends in such a call or in a call that a
+/// trap or `int3` follows (`analysis::NoReturnRules::TrapAfterCallV1`,
+/// images without Go functions; analyzer
+/// `+reachable-disassembly-elf-x64-trap-noreturn-v1`). v193 and earlier
+/// sweeps arrive as `AnalysisProfile::PreTrapNoReturn` and keep theirs.
+const ELF_X64_TRAP_NORETURN_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v195");
+/// v196: sweeps of little-endian AArch64 ELF inputs (v194 before, v198
+/// after), with v194's IR schema and semantic profile over graphs made under
+/// what is now `AnalysisProfile::PreStrictTraps`: v3 callee summaries, which summarize a
+/// `Partial` graph only when every trap that ends one of its paths never
+/// returns, a `brk` or `udf` (`callee_effects::SummaryMode::TrapChecked`;
+/// analyzer
+/// `+reachable-disassembly-elf-aarch64-callee-effects-v3`). v194 sweeps
+/// arrive as `AnalysisProfile::PreTrapNoReturn` and keep theirs.
+const ELF_AARCH64_TRAP_NORETURN_SWEEP_PROFILE: &str =
+    concat!(identity_version!(), "+image-sweep-v196");
+/// v197: sweeps of little-endian x86-64 ELF inputs (v195 before, v199
+/// after), with v195's IR schema and semantic profile over graphs made under
+/// what is now `AnalysisProfile::PreRustTables`, whose noreturn proofs take
+/// only `ud2`, `int 0x29` or `int3` padding past the function's declared end
+/// after a call as the end of a path, and no nested call whose evidence
+/// needs its call site (`analysis::NoReturnRules::TrapAfterCall`; analyzer
+/// `+reachable-disassembly-elf-x64-trap-noreturn-v2`). v195 sweeps arrive as
+/// `AnalysisProfile::PreStrictTraps` and keep theirs.
+const ELF_X64_STRICT_TRAP_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v197");
+/// v199: sweeps of little-endian x86-64 ELF inputs (v197 before, v200
+/// after), with v197's IR schema and semantic profile over graphs made under
+/// what is now `AnalysisProfile::PreRowBounds`, whose unguarded tables read
+/// their rows under `jump_table::UnguardedRows::Proved`: a selector masked
+/// with `and` bounds the rows without assumption, and the rows stop at the
+/// first destination inside an instruction the function decodes (analyzer
+/// `+reachable-disassembly-elf-x64-unguarded-rows-v1`). v197 sweeps arrive
+/// as `AnalysisProfile::PreRustTables` and keep theirs.
+const ELF_X64_RUST_TABLES_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v199");
+/// From v200: new sweeps of little-endian x86-64 ELF inputs (v199 before),
+/// with v199's IR schema and semantic profile over graphs made under
+/// `AnalysisProfile::Current`, whose unguarded tables read their rows under
+/// `jump_table::UnguardedRows::Bounded`: rows stop at the next table the
+/// image's code addresses, a destination outside the function extent is a
+/// case when it lies in a part of the function (an instruction its graph
+/// decodes, a range the unwind table enters in another frame), and a table
+/// that no such bound ends keeps an assumption under which its switch is
+/// not exhaustive (analyzer `+reachable-disassembly-elf-x64-unguarded-rows-v2`).
+/// v199 sweeps arrive as `AnalysisProfile::PreRowBounds` and keep theirs.
+const ELF_X64_ROW_BOUNDS_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v200");
+
+// Separate plans where the graph policy and the instruction lift now coexist.
+const ELF_X64_STRICT_TABLES_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v204");
+const ELF_X64_BOUNDED_DISPATCH_SWEEP_PROFILE: &str =
+    concat!(identity_version!(), "+image-sweep-v201");
+const ELF_AARCH64_STRICT_CLOSURE_SWEEP_PROFILE: &str =
+    concat!(identity_version!(), "+image-sweep-v202");
+const PE_X64_LARGE_DIRECTORY_AVX_SWEEP_PROFILE: &str =
+    concat!(identity_version!(), "+image-sweep-v203");
+/// From v198: new sweeps of little-endian AArch64 ELF inputs (v196 before),
+/// with v196's IR schema and semantic profile over graphs made under
+/// `AnalysisProfile::Current`: v4 callee summaries, which summarize a
+/// `Partial` graph only when every warning is one a summary explains, any
+/// `brk #imm16` or `udf #imm16` among the traps
+/// (`callee_effects::SummaryMode::TrapCheckedStrict`; analyzer
+/// `+reachable-disassembly-elf-aarch64-callee-effects-v4`). v196 sweeps
+/// arrive as `AnalysisProfile::PreStrictTraps` and keep theirs.
+const ELF_AARCH64_STRICT_TRAP_SWEEP_PROFILE: &str =
+    concat!(identity_version!(), "+image-sweep-v198");
 /// From v129: new sweeps of a PE32+ x64 input whose headers declare more
 /// exception rows than the readers of v124 read in full
 /// (`image::PE_X64_LEGACY_EXCEPTION_ROWS`), with v124's IR schema, semantic
@@ -818,6 +933,24 @@ fn is_sealed_profile(name: &str) -> bool {
             | PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE
             | PE_X64_NORETURN_CLOSURE_SWEEP_PROFILE
             | PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE
+            | PE_X64_SIMD_SWEEP_PROFILE
+            | ELF_X64_SIMD_SWEEP_PROFILE
+            | ELF_AARCH64_NEON_SWEEP_PROFILE
+            | ELF_X64_JUMP_TABLE_SWEEP_PROFILE
+            | ELF_AARCH64_BOUNDED_SWEEP_PROFILE
+            | PE_X64_AVX512_X87_SWEEP_PROFILE
+            | PE_X64_LARGE_DIRECTORY_AVX_SWEEP_PROFILE
+            | ELF_X64_AVX512_X87_SWEEP_PROFILE
+            | ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE
+            | ELF_X64_TRAP_NORETURN_SWEEP_PROFILE
+            | ELF_AARCH64_TRAP_NORETURN_SWEEP_PROFILE
+            | ELF_X64_STRICT_TRAP_SWEEP_PROFILE
+            | ELF_X64_RUST_TABLES_SWEEP_PROFILE
+            | ELF_X64_ROW_BOUNDS_SWEEP_PROFILE
+            | ELF_X64_STRICT_TABLES_SWEEP_PROFILE
+            | ELF_X64_BOUNDED_DISPATCH_SWEEP_PROFILE
+            | ELF_AARCH64_STRICT_TRAP_SWEEP_PROFILE
+            | ELF_AARCH64_STRICT_CLOSURE_SWEEP_PROFILE
             | PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE
             | READABLE_SWEEP_PROFILE
             | ELF_X64_FLOAT_VALUES_SWEEP_PROFILE
@@ -1145,6 +1278,24 @@ impl Manifest {
                     | PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE
                     | PE_X64_NORETURN_CLOSURE_SWEEP_PROFILE
                     | PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE
+                    | PE_X64_SIMD_SWEEP_PROFILE
+                    | ELF_X64_SIMD_SWEEP_PROFILE
+                    | ELF_AARCH64_NEON_SWEEP_PROFILE
+                    | ELF_X64_JUMP_TABLE_SWEEP_PROFILE
+                    | ELF_AARCH64_BOUNDED_SWEEP_PROFILE
+                    | PE_X64_AVX512_X87_SWEEP_PROFILE
+                    | PE_X64_LARGE_DIRECTORY_AVX_SWEEP_PROFILE
+                    | ELF_X64_AVX512_X87_SWEEP_PROFILE
+                    | ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE
+                    | ELF_X64_TRAP_NORETURN_SWEEP_PROFILE
+                    | ELF_AARCH64_TRAP_NORETURN_SWEEP_PROFILE
+                    | ELF_X64_STRICT_TRAP_SWEEP_PROFILE
+                    | ELF_X64_RUST_TABLES_SWEEP_PROFILE
+                    | ELF_X64_ROW_BOUNDS_SWEEP_PROFILE
+                    | ELF_X64_STRICT_TABLES_SWEEP_PROFILE
+                    | ELF_X64_BOUNDED_DISPATCH_SWEEP_PROFILE
+                    | ELF_AARCH64_STRICT_TRAP_SWEEP_PROFILE
+                    | ELF_AARCH64_STRICT_CLOSURE_SWEEP_PROFILE
                     | PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE
                     | READABLE_SWEEP_PROFILE
                     | ELF_X64_FLOAT_VALUES_SWEEP_PROFILE
@@ -1981,6 +2132,18 @@ fn with_stub_padding_discovery(mut key: ProfileKey) -> ProfileKey {
             | PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE
             | PE_X64_NORETURN_CLOSURE_SWEEP_PROFILE
             | PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE
+            | PE_X64_SIMD_SWEEP_PROFILE
+            | ELF_X64_SIMD_SWEEP_PROFILE
+            | ELF_X64_JUMP_TABLE_SWEEP_PROFILE
+            | PE_X64_AVX512_X87_SWEEP_PROFILE
+            | PE_X64_LARGE_DIRECTORY_AVX_SWEEP_PROFILE
+            | ELF_X64_AVX512_X87_SWEEP_PROFILE
+            | ELF_X64_TRAP_NORETURN_SWEEP_PROFILE
+            | ELF_X64_STRICT_TRAP_SWEEP_PROFILE
+            | ELF_X64_RUST_TABLES_SWEEP_PROFILE
+            | ELF_X64_ROW_BOUNDS_SWEEP_PROFILE
+            | ELF_X64_STRICT_TABLES_SWEEP_PROFILE
+            | ELF_X64_BOUNDED_DISPATCH_SWEEP_PROFILE
             | PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE
     ) {
         key.discovery = Some(STUB_PADDING_DISCOVERY.to_owned());
@@ -2009,6 +2172,12 @@ fn with_aarch64_signed_add(mut key: ProfileKey) -> ProfileKey {
             | THIN_MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE
             | MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE
             | ELF_AARCH64_SYSTEM_SWEEP_PROFILE
+            | ELF_AARCH64_NEON_SWEEP_PROFILE
+            | ELF_AARCH64_BOUNDED_SWEEP_PROFILE
+            | ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE
+            | ELF_AARCH64_TRAP_NORETURN_SWEEP_PROFILE
+            | ELF_AARCH64_STRICT_TRAP_SWEEP_PROFILE
+            | ELF_AARCH64_STRICT_CLOSURE_SWEEP_PROFILE
             | ELF_AARCH64_SYSTEM_FLOAT_VALUES_SWEEP_PROFILE
             | ELF_AARCH64_NORETURN_CLOSURE_SWEEP_PROFILE
             | ELF_AARCH64_PLT_EXPORTS_SWEEP_PROFILE
@@ -2321,12 +2490,13 @@ fn names_newest_key(key: ProfileKey) -> ProfileKey {
     with_stub_padding_discovery(names_semantic_key(key))
 }
 
-/// The return-types layer over names (`PassSet::RETURN_TYPES`): a
-/// function every caller of which in the image ignores its result
-/// registers, whose address nothing may take, is `void`. Plans made under
-/// the names key, or an earlier one, keep it and their bytes. The layer
-/// asks the callee source a new question (`CalleeSource::unread_result`),
-/// so the callee sources take its own digest.
+/// New plans print the return-types layer over names
+/// (`PassSet::RETURN_TYPES`): a function every caller of which in the image
+/// ignores its result registers, whose address nothing may take, is
+/// `void`. Plans made under the names key, or an earlier one, keep it and
+/// their bytes. The layer asks the callee source a new question
+/// (`CalleeSource::unread_result`), so the callee sources take its own
+/// digest.
 fn return_types_semantic_key(key: ProfileKey) -> ProfileKey {
     let mut key = names_semantic_key(key);
     let semantic = semantic_profile_of(Some(&key));
@@ -2337,30 +2507,138 @@ fn return_types_semantic_key(key: ProfileKey) -> ProfileKey {
     key
 }
 
-/// The key of a v125 plan made before the use-types layer: the
+/// The key of a v125 plan made before the field-types layer: the
 /// return-types semantic key with the v125 discovery marker. Such plans
 /// keep it and their bytes.
 fn return_types_newest_key(key: ProfileKey) -> ProfileKey {
     with_stub_padding_discovery(return_types_semantic_key(key))
 }
 
-/// The use-types layer over return types (`PassSet::USE_TYPES`):
-/// parameters read only as signed numbers are
-/// signed, and an unsigned widening of a value the text already prints
-/// with an unsigned cast prints no second cast. Plans made under the
-/// return-types key, or an earlier one, keep it and their bytes.
-///
-/// The callee sources keep the return-types digest, although the layer
-/// asks the callee source new questions: which routines of the Microsoft
-/// x64 C runtime a callee's code is (`CalleeSource::msvc_x64_helper`, kept
-/// in a section of the callee log of its own), and, through
-/// `LiteralSource`, the Mach-O import pointer slots and constant data. No
-/// digest suffix marks them. The package version is part of every
-/// artifact's name, so a store written by an earlier release serves none
-/// of this layer's text, and no release has written use-types text
-/// without these answers.
-fn use_types_semantic_key(key: ProfileKey) -> ProfileKey {
+/// Plans made under the field-types layer over return types
+/// (`PassSet::FIELD_TYPES`): a constant address of mapped data is no
+/// element step, and structure pointers step by their size, take field
+/// addresses and keep what their layout cannot hold under casts. Plans made
+/// under the return-types key, or an earlier one, keep it and their bytes.
+/// The layer asks the callee source nothing the return-types layer does
+/// not, so the callee sources keep its digest.
+fn field_types_semantic_key(key: ProfileKey) -> ProfileKey {
     let mut key = return_types_semantic_key(key);
+    let semantic = semantic_profile_of(Some(&key));
+    let semantic = semantic_profiles::with_field_types(semantic);
+    key.semantic_profile = semantic.id;
+    key
+}
+
+/// The key of a v125 plan made before the callee-arity layer: the
+/// field-types semantic key with the v125 discovery marker. Such plans
+/// keep it and their bytes.
+fn field_types_newest_key(key: ProfileKey) -> ProfileKey {
+    with_stub_padding_discovery(field_types_semantic_key(key))
+}
+
+/// Plans made under the callee-arity layer over field types
+/// (`PassSet::CALLEE_ARITY`, profile bit 78): exact arity from complete
+/// closed callee bodies and cross-register argument forwarding. Plans made
+/// under the field-types key, or an earlier one, keep it and their bytes.
+fn callee_arity_semantic_key(key: ProfileKey) -> ProfileKey {
+    let mut key = field_types_semantic_key(key);
+    let semantic = semantic_profile_of(Some(&key));
+    let semantic = semantic_profiles::with_callee_arity(semantic);
+    key.semantic_profile = semantic.id;
+    key.callee_sources =
+        Some(crate::decompile::callees::source_digest_for_profile(semantic.id).to_owned());
+    key
+}
+
+/// The key of a v125 plan made before the sliced-strings layer: the
+/// callee-arity semantic key with the v125 discovery marker. Such plans
+/// keep it and their bytes.
+fn callee_arity_newest_key(key: ProfileKey) -> ProfileKey {
+    with_stub_padding_discovery(callee_arity_semantic_key(key))
+}
+
+/// Plans made under the sliced-strings layer over callee arity
+/// (`PassSet::SLICED_STRINGS`, profile bit 79): length-sliced `(ptr, len)`
+/// read-only string literals when NUL-terminated detection fails or truncates
+/// a packed pool. The layer asks the callee source nothing new, so the callee
+/// sources keep the callee-arity digest.
+fn sliced_strings_semantic_key(key: ProfileKey) -> ProfileKey {
+    let mut key = callee_arity_semantic_key(key);
+    let semantic = semantic_profile_of(Some(&key));
+    let semantic = semantic_profiles::with_sliced_strings(semantic);
+    key.semantic_profile = semantic.id;
+    key
+}
+
+/// The key of a v125 plan made before the merged-exits layer: the
+/// sliced-strings semantic key with the v125 discovery marker. Such plans
+/// keep it and their bytes.
+fn sliced_strings_newest_key(key: ProfileKey) -> ProfileKey {
+    with_stub_padding_discovery(sliced_strings_semantic_key(key))
+}
+
+/// Plans created under the merged-exits layer (`PassSet::MERGED_EXITS`,
+/// profile bit 80), before variable-storage comments.
+fn merged_exits_semantic_key(key: ProfileKey) -> ProfileKey {
+    let mut key = sliced_strings_semantic_key(key);
+    let semantic = semantic_profile_of(Some(&key));
+    let semantic = semantic_profiles::with_merged_exits(semantic);
+    key.semantic_profile = semantic.id;
+    key
+}
+
+fn merged_exits_newest_key(key: ProfileKey) -> ProfileKey {
+    with_stub_padding_discovery(merged_exits_semantic_key(key))
+}
+
+/// Plans created under the variable-storage comment layer
+/// (`PassSet::VAR_STORAGE`, profile bit 81), before extended Go ABI and
+/// noreturn callee arity.
+fn var_storage_semantic_key(key: ProfileKey) -> ProfileKey {
+    let mut key = merged_exits_semantic_key(key);
+    let semantic = semantic_profile_of(Some(&key));
+    let semantic = semantic_profiles::with_var_storage(semantic);
+    key.semantic_profile = semantic.id;
+    key
+}
+
+fn var_storage_newest_key(key: ProfileKey) -> ProfileKey {
+    with_stub_padding_discovery(var_storage_semantic_key(key))
+}
+
+/// Plans made under the extended Go ABI and noreturn callee-arity layer over
+/// variable-storage comments (`PassSet::EXTENDED_ABI_ARITY`, profile bit 82).
+/// The layer asks the callee source nothing new, so the callee sources keep
+/// the callee-arity digest. Plans made under the variable-storage key, or an
+/// earlier one, keep it and their bytes.
+fn extended_abi_arity_semantic_key(key: ProfileKey) -> ProfileKey {
+    let mut key = var_storage_semantic_key(key);
+    let semantic = semantic_profile_of(Some(&key));
+    let semantic = semantic_profiles::with_extended_abi_arity(semantic);
+    key.semantic_profile = semantic.id;
+    key
+}
+
+/// The key of a v125 plan made before the use-types layer: the extended
+/// ABI arity semantic key with the v125 discovery marker. Such plans keep it
+/// and their bytes.
+fn extended_abi_arity_newest_key(key: ProfileKey) -> ProfileKey {
+    with_stub_padding_discovery(extended_abi_arity_semantic_key(key))
+}
+
+/// Plans made under the use-types layer over the extended ABI arity layer
+/// (`PassSet::USE_TYPES`, profile bit 37): parameters read only as signed
+/// numbers are signed, an unsigned widening of a value the text already
+/// prints with an unsigned cast prints no second cast, frame objects of
+/// several fields are local structures and globals take their data symbols'
+/// names. Plans made under the extended ABI arity key, or an earlier one,
+/// keep it and their bytes. The layer asks the callee source new questions
+/// (which routines of the Microsoft x64 C runtime a callee's code is, in a
+/// section of the callee log of its own), so the callee sources take the
+/// use-types digest (`callees::source_digest_for_profile`): a callee log
+/// written before the layer is never read for its answers.
+fn use_types_semantic_key(key: ProfileKey) -> ProfileKey {
+    let mut key = extended_abi_arity_semantic_key(key);
     let semantic = semantic_profile_of(Some(&key));
     let semantic = semantic_profiles::with_use_types(semantic);
     key.semantic_profile = semantic.id;
@@ -2376,28 +2654,293 @@ fn use_types_newest_key(key: ProfileKey) -> ProfileKey {
     with_stub_padding_discovery(use_types_semantic_key(key))
 }
 
-/// The mixed Boolean-arithmetic layer over use types
-/// (`PassSet::MBA_ADD`): `(x & y) + (x | y)` is `x + y`. Plans made under
-/// the use-types key, or an earlier one, keep it and their bytes. The
-/// callee sources keep the return-types digest: the layer asks the callee
-/// source nothing.
+/// Plans made under the mixed Boolean-arithmetic layer over use types
+/// (`PassSet::MBA_ADD`, profile bit 38): `(x & y) + (x | y)` is `x + y`.
+/// Plans made under the use-types key, or an earlier one, keep it and their
+/// bytes. The layer asks the callee source nothing, so the callee sources
+/// keep the use-types digest.
 fn mba_add_semantic_key(key: ProfileKey) -> ProfileKey {
     let mut key = use_types_semantic_key(key);
     let semantic = semantic_profile_of(Some(&key));
     let semantic = semantic_profiles::with_mba_add(semantic);
+    key.semantic_profile = semantic.id;
+    key
+}
+
+/// The key of a v125 plan made before the AAPCS64 floating-point results
+/// layer: the mixed Boolean-arithmetic semantic key with the v125 discovery
+/// marker. Such plans keep it and their bytes.
+fn mba_add_newest_key(key: ProfileKey) -> ProfileKey {
+    with_stub_padding_discovery(mba_add_semantic_key(key))
+}
+
+/// Plans made under the AAPCS64 floating-point results layer over mixed
+/// Boolean-arithmetic (`PassSet::AAPCS64_FLOAT_RESULTS`, profile bit 83) in
+/// the use-types variant. Their callee logs hold
+/// none of the answers recorded runs used to lose. Such plans keep the key
+/// and their bytes.
+fn aapcs64_float_results_v1_semantic_key(key: ProfileKey) -> ProfileKey {
+    let mut key = mba_add_semantic_key(key);
+    let semantic = semantic_profile_of(Some(&key));
+    let semantic = semantic_profiles::with_aapcs64_float_results(semantic);
+    key.semantic_profile = semantic.id;
+    key
+}
+
+/// The key of a v125 plan of [`aapcs64_float_results_v1_semantic_key`]: with
+/// the v125 discovery marker.
+fn aapcs64_float_results_v1_newest_key(key: ProfileKey) -> ProfileKey {
+    with_stub_padding_discovery(aapcs64_float_results_v1_semantic_key(key))
+}
+
+/// Legacy plans use the AAPCS64 floating-point results profile (bit 83)
+/// with the recorded-answers callee digest
+/// (`callees::recorded_answers_digest_on_float_results`). Such plans keep
+/// the key and resume under that build's rules, which the recorded-answers
+/// twin (bit 84) holds (`rendering_profile_of`).
+fn recorded_answers_on_float_results_semantic_key(key: ProfileKey) -> ProfileKey {
+    let mut key = aapcs64_float_results_v1_semantic_key(key);
+    if let Some(digest) = crate::decompile::callees::recorded_answers_digest_on_float_results(
+        semantic_profile_of(Some(&key)),
+    ) {
+        key.callee_sources = Some(digest.to_owned());
+    }
+    key
+}
+
+/// The key of a v125 plan of [`recorded_answers_on_float_results_semantic_key`]:
+/// with the v125 discovery marker.
+fn recorded_answers_on_float_results_newest_key(key: ProfileKey) -> ProfileKey {
+    with_stub_padding_discovery(recorded_answers_on_float_results_semantic_key(key))
+}
+
+/// Plans made under the recorded-answers layer over the AAPCS64
+/// floating-point results layer (profile bit 84): their
+/// callee sources take the recorded-answers digest
+/// (`callees::source_digest_for_profile`), a recorded run keeps every answer
+/// it uses (the use-types layer's import pointers and read-only values, void
+/// results, local PLT targets, strings and data names), so a sweep prints
+/// what the direct decompile prints, and the three text corrections
+/// apply. Such plans keep the key and their bytes.
+fn recorded_answers_semantic_key(key: ProfileKey) -> ProfileKey {
+    let mut key = aapcs64_float_results_v1_semantic_key(key);
+    let semantic = semantic_profile_of(Some(&key));
+    let semantic = semantic_profiles::with_recorded_answers(semantic);
     key.semantic_profile = semantic.id;
     key.callee_sources =
         Some(crate::decompile::callees::source_digest_for_profile(semantic.id).to_owned());
     key
 }
 
-/// The key of a v125 plan made before the pair-results layer: the mixed
-/// Boolean-arithmetic semantic key with the v125 discovery marker. Such
-/// plans keep it and their bytes.
-fn mba_add_newest_key(key: ProfileKey) -> ProfileKey {
-    with_stub_padding_discovery(mba_add_semantic_key(key))
+/// The key of a v125 plan of [`recorded_answers_semantic_key`]: with the
+/// v125 discovery marker.
+fn recorded_answers_newest_key(key: ProfileKey) -> ProfileKey {
+    with_stub_padding_discovery(recorded_answers_semantic_key(key))
 }
 
+/// Plans made under the shown-arity layer over the recorded-answers layer
+/// (profile bit 85): a callee's argument count is proved
+/// against what the text shows, and their callee sources take the
+/// shown-arity digest (`callees::source_digest_for_profile`), whose
+/// recorded runs keep the shown-arity answers. Such plans keep the key and
+/// their bytes.
+fn shown_arity_semantic_key(key: ProfileKey) -> ProfileKey {
+    let mut key = recorded_answers_semantic_key(key);
+    let semantic = semantic_profile_of(Some(&key));
+    let semantic = semantic_profiles::with_shown_arity(semantic);
+    key.semantic_profile = semantic.id;
+    key.callee_sources =
+        Some(crate::decompile::callees::source_digest_for_profile(semantic.id).to_owned());
+    key
+}
+
+/// The key of a v125 plan of [`shown_arity_semantic_key`]: with the v125
+/// discovery marker.
+fn shown_arity_newest_key(key: ProfileKey) -> ProfileKey {
+    with_stub_padding_discovery(shown_arity_semantic_key(key))
+}
+
+/// Plans made under the strict shown-arity layer over the shown-arity layer
+/// (profile bit 86): an unresolved indirect call or tail
+/// jump that leaves an argument register past what it shows holding the
+/// entry value leaves its body open, an argument a prototype declares wider
+/// than the bits written is not narrowed, and a direct tail jump to a
+/// prototyped callee is no forward. Their callee sources take the strict
+/// digest, whose recorded runs keep the strict answers. Such plans keep the
+/// key and their bytes.
+fn strict_shown_arity_semantic_key(key: ProfileKey) -> ProfileKey {
+    let mut key = shown_arity_semantic_key(key);
+    let semantic = semantic_profile_of(Some(&key));
+    let semantic = semantic_profiles::with_strict_shown_arity(semantic);
+    key.semantic_profile = semantic.id;
+    key.callee_sources =
+        Some(crate::decompile::callees::source_digest_for_profile(semantic.id).to_owned());
+    key
+}
+
+/// The key of a v125 plan of [`strict_shown_arity_semantic_key`]: with the
+/// v125 discovery marker.
+fn strict_shown_arity_newest_key(key: ProfileKey) -> ProfileKey {
+    with_stub_padding_discovery(strict_shown_arity_semantic_key(key))
+}
+
+/// Plans made under the unread-unknown-bits layer over the strict
+/// shown-arity layer (profile bit 87): unknown bits nothing
+/// reads leave the text. Their callee sources take the layer's digest, whose
+/// recorded runs keep the answers of callees decompiled under it. Such plans
+/// keep the key and their bytes.
+fn unread_unknown_bits_semantic_key(key: ProfileKey) -> ProfileKey {
+    let mut key = strict_shown_arity_semantic_key(key);
+    let semantic = semantic_profile_of(Some(&key));
+    let semantic = semantic_profiles::with_unread_unknown_bits(semantic);
+    key.semantic_profile = semantic.id;
+    key.callee_sources =
+        Some(crate::decompile::callees::source_digest_for_profile(semantic.id).to_owned());
+    key
+}
+
+/// The key of a v125 plan of [`unread_unknown_bits_semantic_key`]: with the
+/// v125 discovery marker.
+fn unread_unknown_bits_newest_key(key: ProfileKey) -> ProfileKey {
+    with_stub_padding_discovery(unread_unknown_bits_semantic_key(key))
+}
+
+/// Plans made under the callee-preserved-registers layer over the
+/// unread-unknown-bits layer (profile bit 88): caller-saved
+/// integer and vector registers proved intact across local, non-interposable
+/// direct callees stay live across calls. Their callee sources take the
+/// layer's digest, whose recorded runs keep the proved preserved masks. Such
+/// plans keep the key and their bytes.
+fn callee_preserved_regs_semantic_key(key: ProfileKey) -> ProfileKey {
+    let mut key = unread_unknown_bits_semantic_key(key);
+    let semantic = semantic_profile_of(Some(&key));
+    let semantic = semantic_profiles::with_callee_preserved_regs(semantic);
+    key.semantic_profile = semantic.id;
+    key.callee_sources =
+        Some(crate::decompile::callees::source_digest_for_profile(semantic.id).to_owned());
+    key
+}
+
+/// The key of a v125 plan of [`callee_preserved_regs_semantic_key`]: with
+/// the v125 discovery marker.
+fn callee_preserved_regs_newest_key(key: ProfileKey) -> ProfileKey {
+    with_stub_padding_discovery(callee_preserved_regs_semantic_key(key))
+}
+
+/// Plans made under the callee-saved table-bases layer over the
+/// callee-preserved-registers layer (profile bit 89): a jump
+/// table whose base a caller keeps in a callee-saved register across calls
+/// to callees proved to keep it is a switch. Their callee sources take the
+/// layer's digest. Such plans keep the key and their bytes.
+fn callee_saved_table_bases_semantic_key(key: ProfileKey) -> ProfileKey {
+    let mut key = callee_preserved_regs_semantic_key(key);
+    let semantic = semantic_profile_of(Some(&key));
+    let semantic = semantic_profiles::with_callee_saved_table_bases(semantic);
+    key.semantic_profile = semantic.id;
+    key.callee_sources =
+        Some(crate::decompile::callees::source_digest_for_profile(semantic.id).to_owned());
+    key
+}
+
+/// The key of a v125 plan of [`callee_saved_table_bases_semantic_key`]:
+/// with the v125 discovery marker.
+fn callee_saved_table_bases_newest_key(key: ProfileKey) -> ProfileKey {
+    with_stub_padding_discovery(callee_saved_table_bases_semantic_key(key))
+}
+
+/// Plans made under the strict callee proofs (profile bit 90) over the
+/// callee-saved table-bases layer: callees proved under the
+/// strict layouts (tags 11 to 16). Their callee sources take the layer's
+/// digest. Such plans keep the key and their bytes.
+fn strict_callee_proofs_semantic_key(key: ProfileKey) -> ProfileKey {
+    let mut key = callee_saved_table_bases_semantic_key(key);
+    let semantic = semantic_profile_of(Some(&key));
+    let semantic = semantic_profiles::with_strict_callee_proofs(semantic);
+    key.semantic_profile = semantic.id;
+    key.callee_sources =
+        Some(crate::decompile::callees::source_digest_for_profile(semantic.id).to_owned());
+    key
+}
+
+/// The key of a v125 plan of [`strict_callee_proofs_semantic_key`]: with
+/// the v125 discovery marker.
+fn strict_callee_proofs_newest_key(key: ProfileKey) -> ProfileKey {
+    with_stub_padding_discovery(strict_callee_proofs_semantic_key(key))
+}
+
+/// Plans made under the indirect-tail-targets layer (profile bit 91) over
+/// the strict callee proofs. Their callee sources take the
+/// layer's digest. Such plans keep the key and their bytes.
+fn indirect_tail_targets_semantic_key(key: ProfileKey) -> ProfileKey {
+    let mut key = strict_callee_proofs_semantic_key(key);
+    let semantic = semantic_profile_of(Some(&key));
+    let semantic = semantic_profiles::with_indirect_tail_targets(semantic);
+    key.semantic_profile = semantic.id;
+    key.callee_sources =
+        Some(crate::decompile::callees::source_digest_for_profile(semantic.id).to_owned());
+    key
+}
+
+/// The key of a v125 plan of [`indirect_tail_targets_semantic_key`]: with
+/// the v125 discovery marker.
+fn indirect_tail_targets_newest_key(key: ProfileKey) -> ProfileKey {
+    with_stub_padding_discovery(indirect_tail_targets_semantic_key(key))
+}
+
+/// New plans resolve the jumps the image's static data decides (profile bit
+/// 61) over the indirect tail targets: a fixed row of a recovered table is
+/// its value, a jump that then has one known target goes there, and a start
+/// the image's function table declares counts as a function. Their callee
+/// sources take the layer's digest. Plans made under an earlier key keep it
+/// and their bytes.
+fn static_jump_targets_semantic_key(key: ProfileKey) -> ProfileKey {
+    let mut key = indirect_tail_targets_semantic_key(key);
+    let semantic = semantic_profile_of(Some(&key));
+    let semantic = semantic_profiles::with_static_jump_targets(semantic);
+    key.semantic_profile = semantic.id;
+    key.callee_sources =
+        Some(crate::decompile::callees::source_digest_for_profile(semantic.id).to_owned());
+    key
+}
+
+/// Whether a plan was made under superseded rules: sweep v146,
+/// whose noreturn proofs took a call that a trap or `int3` follows
+/// (`analysis::NoReturnRules::TrapAfterCallV1`), or the callee
+/// preserved-registers layer of bit 88 alone, which proved a register kept
+/// from the lowest block of a callee (`PreservedRules::LowestBlock`). Such
+/// a plan, or one that could treat a speculative row count as exhaustive,
+/// stays readable, its rows and artifacts as they were written, but
+/// is never resumed: finishing it would add rows under those rules. A new
+/// plan starts under the current ones.
+fn under_retired_rules(key: Option<&ProfileKey>) -> bool {
+    key.is_some_and(|key| {
+        // These x64 plans can publish an exhaustive switch from a prefix.
+        // Leave the recorded graph and documents available for inspection.
+        key.name == ELF_X64_TRAP_NORETURN_SWEEP_PROFILE
+            || (!semantic_profile_of(Some(key)).has_strict_tables()
+                && matches!(
+                    key.name.as_str(),
+                    ELF_X64_RUST_TABLES_SWEEP_PROFILE
+                        | ELF_X64_ROW_BOUNDS_SWEEP_PROFILE
+                        | ELF_X64_BOUNDED_DISPATCH_SWEEP_PROFILE
+                        | ELF_X64_UNOPTIMIZED_DISPATCH_SWEEP_PROFILE
+                        | ELF_X64_NORETURN_CLOSURE_SWEEP_PROFILE
+                        | ELF_X64_PLT_EXPORTS_SWEEP_PROFILE
+                        | ELF_X64_STRICT_TRAP_SWEEP_PROFILE
+                        | ELF_X64_AVX512_X87_SWEEP_PROFILE
+                        | ELF_X64_JUMP_TABLE_SWEEP_PROFILE
+                        | PE_X64_LARGE_DIRECTORY_AVX_SWEEP_PROFILE
+                        | PE_X64_AVX512_X87_SWEEP_PROFILE
+                        | PE_X64_SIMD_SWEEP_PROFILE
+                ))
+            || semantic_profile_of(Some(key)).preserved_rules()
+                == Some(crate::callee_effects::PreservedRules::LowestBlock)
+    })
+}
+
+fn static_jump_targets_newest_key(key: ProfileKey) -> ProfileKey {
+    with_stub_padding_discovery(static_jump_targets_semantic_key(key))
+}
 /// The pair-results layer over mixed Boolean-arithmetic
 /// (`PassSet::PAIR_RESULTS`): a value a function leaves in the second
 /// integer return register is the second half of a pair result where the
@@ -2406,7 +2949,7 @@ fn mba_add_newest_key(key: ProfileKey) -> ProfileKey {
 /// layer asks the callee source a new question, so the callee sources take
 /// its own digest.
 fn pair_results_semantic_key(key: ProfileKey) -> ProfileKey {
-    let mut key = mba_add_semantic_key(key);
+    let mut key = static_jump_targets_semantic_key(key);
     let semantic = semantic_profile_of(Some(&key));
     let semantic = semantic_profiles::with_pair_results(semantic);
     key.semantic_profile = semantic.id;
@@ -2574,7 +3117,7 @@ fn loads_read_once_newest_key(key: ProfileKey) -> ProfileKey {
 /// layer asks the callee source nothing, so the callee sources keep the
 /// source-structure digest, and no sweep is renamed.
 fn explicit_operands_semantic_key(key: ProfileKey) -> ProfileKey {
-    let mut key = loads_read_once_semantic_key(key);
+    let mut key = managed_semantic_key(key);
     let semantic = semantic_profile_of(Some(&key));
     let semantic = semantic_profiles::with_explicit_operands(semantic);
     key.semantic_profile = semantic.id;
@@ -2911,6 +3454,255 @@ fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
     }
     key
 }
+fn strict_tables_semantic_key(key: ProfileKey) -> ProfileKey {
+    let mut key = loads_read_once_semantic_key(key);
+    let semantic = semantic_profiles::with_strict_tables(semantic_profile_of(Some(&key)));
+    key.semantic_profile = semantic.id;
+    // The plan owns the digest beyond the borrowed profile lookup.
+    key.callee_sources =
+        Some(crate::decompile::callees::source_digest_for_profile(semantic.id).to_owned());
+    key
+}
+
+fn strict_tables_newest_key(key: ProfileKey) -> ProfileKey {
+    with_macho_metadata_starts_discovery(with_stub_padding_discovery(strict_tables_semantic_key(
+        key,
+    )))
+}
+
+fn argument_semantic_key(key: ProfileKey) -> ProfileKey {
+    let mut key = strict_tables_semantic_key(key);
+    let semantic = semantic_profiles::with_argument_evidence(semantic_profile_of(Some(&key)));
+    key.semantic_profile = semantic.id;
+    // The plan owns the digest beyond the borrowed profile lookup.
+    key.callee_sources =
+        Some(crate::decompile::callees::source_digest_for_profile(semantic.id).to_owned());
+    key
+}
+
+fn argument_newest_key(key: ProfileKey) -> ProfileKey {
+    with_macho_metadata_starts_discovery(with_stub_padding_discovery(argument_semantic_key(key)))
+}
+
+fn go_input_semantic_key(key: ProfileKey) -> ProfileKey {
+    go_semantic_key(key, semantic_profiles::with_go_inputs)
+}
+
+fn go_input_newest_key(key: ProfileKey) -> ProfileKey {
+    with_macho_metadata_starts_discovery(with_stub_padding_discovery(go_input_semantic_key(key)))
+}
+
+fn go_spill_semantic_key(key: ProfileKey) -> ProfileKey {
+    go_semantic_key(key, |prior| {
+        semantic_profiles::with_go_spills(semantic_profiles::with_go_inputs(prior))
+    })
+}
+
+fn go_spill_newest_key(key: ProfileKey) -> ProfileKey {
+    with_macho_metadata_starts_discovery(with_stub_padding_discovery(go_spill_semantic_key(key)))
+}
+
+fn call_proof_semantic_key(key: ProfileKey) -> ProfileKey {
+    go_semantic_key(key, call_proof_profile)
+}
+
+fn call_proof_newest_key(key: ProfileKey) -> ProfileKey {
+    with_macho_metadata_starts_discovery(with_stub_padding_discovery(call_proof_semantic_key(key)))
+}
+
+fn call_proof_profile(
+    prior: &'static semantic_profiles::SemanticProfile,
+) -> &'static semantic_profiles::SemanticProfile {
+    semantic_profiles::with_call_proofs(semantic_profiles::with_go_spills(
+        semantic_profiles::with_go_inputs(prior),
+    ))
+}
+
+fn go_tail_semantic_key(key: ProfileKey) -> ProfileKey {
+    go_semantic_key(key, |prior| {
+        semantic_profiles::with_go_tail_inputs(call_proof_profile(prior))
+    })
+}
+
+fn go_tail_newest_key(key: ProfileKey) -> ProfileKey {
+    with_macho_metadata_starts_discovery(with_stub_padding_discovery(go_tail_semantic_key(key)))
+}
+
+fn input_proof_profile(
+    prior: &'static semantic_profiles::SemanticProfile,
+) -> &'static semantic_profiles::SemanticProfile {
+    semantic_profiles::with_input_proofs(semantic_profiles::with_go_tail_inputs(
+        call_proof_profile(prior),
+    ))
+}
+
+fn input_proof_key(key: ProfileKey) -> ProfileKey {
+    go_semantic_key(key, input_proof_profile)
+}
+
+fn input_proof_newest_key(key: ProfileKey) -> ProfileKey {
+    with_macho_metadata_starts_discovery(with_stub_padding_discovery(input_proof_key(key)))
+}
+
+fn go_frame_key(key: ProfileKey) -> ProfileKey {
+    go_semantic_key(key, |prior| {
+        semantic_profiles::with_go_frames(input_proof_profile(prior))
+    })
+}
+
+fn go_frame_newest_key(key: ProfileKey) -> ProfileKey {
+    with_macho_metadata_starts_discovery(with_stub_padding_discovery(go_frame_key(key)))
+}
+
+fn padded_spill_profile(
+    prior: &'static semantic_profiles::SemanticProfile,
+) -> &'static semantic_profiles::SemanticProfile {
+    semantic_profiles::with_padded_spills(semantic_profiles::with_go_frames(input_proof_profile(
+        prior,
+    )))
+}
+
+fn padded_spill_key(key: ProfileKey) -> ProfileKey {
+    go_semantic_key(key, padded_spill_profile)
+}
+
+fn padded_spill_newest_key(key: ProfileKey) -> ProfileKey {
+    with_macho_metadata_starts_discovery(with_stub_padding_discovery(padded_spill_key(key)))
+}
+
+fn aligned_restart_profile(
+    prior: &'static semantic_profiles::SemanticProfile,
+) -> &'static semantic_profiles::SemanticProfile {
+    semantic_profiles::with_aligned_restarts(padded_spill_profile(prior))
+}
+
+fn aligned_restart_key(key: ProfileKey) -> ProfileKey {
+    go_semantic_key(key, aligned_restart_profile)
+}
+
+fn aligned_restart_newest_key(key: ProfileKey) -> ProfileKey {
+    with_macho_metadata_starts_discovery(with_stub_padding_discovery(aligned_restart_key(key)))
+}
+
+fn flat_trace_key(key: ProfileKey) -> ProfileKey {
+    go_semantic_key(key, |prior| {
+        semantic_profiles::with_flat_traces(aligned_restart_profile(prior))
+    })
+}
+
+fn flat_trace_newest_key(key: ProfileKey) -> ProfileKey {
+    with_macho_metadata_starts_discovery(with_stub_padding_discovery(flat_trace_key(key)))
+}
+
+fn frame_provenance_key(key: ProfileKey) -> ProfileKey {
+    go_semantic_key(key, frame_provenance_profile)
+}
+
+fn frame_provenance_profile(
+    prior: &'static semantic_profiles::SemanticProfile,
+) -> &'static semantic_profiles::SemanticProfile {
+    semantic_profiles::with_frame_provenance(semantic_profiles::with_flat_traces(
+        aligned_restart_profile(prior),
+    ))
+}
+
+fn frame_provenance_newest_key(key: ProfileKey) -> ProfileKey {
+    with_macho_metadata_starts_discovery(with_stub_padding_discovery(frame_provenance_key(key)))
+}
+
+fn frame_bounds_profile(
+    prior: &'static semantic_profiles::SemanticProfile,
+) -> &'static semantic_profiles::SemanticProfile {
+    semantic_profiles::with_frame_bounds(frame_provenance_profile(prior))
+}
+
+fn frame_bounds_key(key: ProfileKey) -> ProfileKey {
+    go_semantic_key(key, frame_bounds_profile)
+}
+
+fn frame_bounds_newest_key(key: ProfileKey) -> ProfileKey {
+    with_macho_metadata_starts_discovery(with_stub_padding_discovery(frame_bounds_key(key)))
+}
+
+fn managed_profile(
+    prior: &'static semantic_profiles::SemanticProfile,
+) -> &'static semantic_profiles::SemanticProfile {
+    semantic_profiles::with_native_aot_signatures(frame_bounds_profile(prior))
+}
+
+fn managed_key(key: ProfileKey) -> ProfileKey {
+    go_semantic_key(key, managed_profile)
+}
+
+fn managed_newest_key(key: ProfileKey) -> ProfileKey {
+    with_macho_metadata_starts_discovery(with_stub_padding_discovery(managed_key(key)))
+}
+
+fn panic_bounds_profile(
+    prior: &'static semantic_profiles::SemanticProfile,
+) -> &'static semantic_profiles::SemanticProfile {
+    semantic_profiles::with_go_bounds(managed_profile(prior))
+}
+
+fn panic_bounds_key(key: ProfileKey) -> ProfileKey {
+    go_semantic_key(key, panic_bounds_profile)
+}
+
+fn panic_bounds_newest_key(key: ProfileKey) -> ProfileKey {
+    with_macho_metadata_starts_discovery(with_stub_padding_discovery(panic_bounds_key(key)))
+}
+
+fn register_returns_profile(
+    prior: &'static semantic_profiles::SemanticProfile,
+) -> &'static semantic_profiles::SemanticProfile {
+    semantic_profiles::with_register_returns(panic_bounds_profile(prior))
+}
+
+fn register_returns_key(key: ProfileKey) -> ProfileKey {
+    go_semantic_key(key, register_returns_profile)
+}
+
+fn register_returns_newest_key(key: ProfileKey) -> ProfileKey {
+    with_macho_metadata_starts_discovery(with_stub_padding_discovery(register_returns_key(key)))
+}
+
+fn managed_semantic_newest_key(key: ProfileKey) -> ProfileKey {
+    with_macho_metadata_starts_discovery(with_stub_padding_discovery(managed_semantic_key(key)))
+}
+
+fn managed_semantic_key(key: ProfileKey) -> ProfileKey {
+    go_semantic_key(key, |prior| {
+        semantic_profiles::with_managed_abi(semantic_profiles::with_bounds_registers(
+            register_returns_profile(prior),
+        ))
+    })
+}
+
+fn bounds_registers_newest_key(key: ProfileKey) -> ProfileKey {
+    with_macho_metadata_starts_discovery(with_stub_padding_discovery(bounds_registers_key(key)))
+}
+
+fn bounds_registers_key(key: ProfileKey) -> ProfileKey {
+    go_semantic_key(key, |prior| {
+        semantic_profiles::with_bounds_registers(register_returns_profile(prior))
+    })
+}
+
+fn go_semantic_key(
+    key: ProfileKey,
+    layer: fn(
+        &'static semantic_profiles::SemanticProfile,
+    ) -> &'static semantic_profiles::SemanticProfile,
+) -> ProfileKey {
+    let mut key = strict_tables_semantic_key(key);
+    let prior = semantic_profiles::with_argument_evidence(semantic_profile_of(Some(&key)));
+    let semantic = layer(prior);
+    key.semantic_profile = semantic.id;
+    // Reuse the owned plan buffer for the new digest.
+    let digest = crate::decompile::callees::source_digest_for_profile(semantic.id);
+    digest.clone_into(key.callee_sources.get_or_insert_with(String::new));
+    key
+}
 
 fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
     let leavew = matches!(
@@ -3112,12 +3904,93 @@ fn explicit_operands_and_older_keys(key: ProfileKey) -> impl Iterator<Item = Pro
     ]
     .into_iter()
     .flatten()
-    .chain(loads_read_once_and_older_keys(key))
+    .chain(proof_and_older_keys(key))
 }
 
 /// The keys of plans made before the explicit-operands layer, the newest
 /// first: the loads-read-once plan with its discovery markers, its key,
 /// then every older key as it was listed before the layer.
+fn proof_and_older_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
+    // An iterator must own the historic keys after the caller drops the request.
+    let newest = managed_semantic_newest_key(key.clone());
+    let latest = managed_semantic_key(key.clone());
+    let registers = bounds_registers_key(key.clone());
+    let registers_newest = bounds_registers_newest_key(key.clone());
+    let returns = register_returns_key(key.clone());
+    let returns_newest = register_returns_newest_key(key.clone());
+    let panic = panic_bounds_key(key.clone());
+    let panic_newest = panic_bounds_newest_key(key.clone());
+    let managed = managed_key(key.clone());
+    let managed_newest = managed_newest_key(key.clone());
+    let bounds = frame_bounds_key(key.clone());
+    let bounds_newest = frame_bounds_newest_key(key.clone());
+    let provenance = frame_provenance_key(key.clone());
+    let provenance_newest = frame_provenance_newest_key(key.clone());
+    let flat = flat_trace_key(key.clone());
+    let flat_newest = flat_trace_newest_key(key.clone());
+    let aligned = aligned_restart_key(key.clone());
+    let aligned_newest = aligned_restart_newest_key(key.clone());
+    let padded = padded_spill_key(key.clone());
+    let padded_newest = padded_spill_newest_key(key.clone());
+    let frames = go_frame_key(key.clone());
+    let frames_newest = go_frame_newest_key(key.clone());
+    let grouped = input_proof_key(key.clone());
+    let grouped_newest = input_proof_newest_key(key.clone());
+    let tails = go_tail_semantic_key(key.clone());
+    let tails_newest = go_tail_newest_key(key.clone());
+    let proofs = call_proof_semantic_key(key.clone());
+    let proofs_newest = call_proof_newest_key(key.clone());
+    let spills = go_spill_semantic_key(key.clone());
+    let spills_newest = go_spill_newest_key(key.clone());
+    let inputs = go_input_semantic_key(key.clone());
+    let inputs_newest = go_input_newest_key(key.clone());
+    let argument = argument_semantic_key(key.clone());
+    let argument_newest = argument_newest_key(key.clone());
+    let previous = strict_tables_semantic_key(key.clone());
+    let previous_newest = strict_tables_newest_key(key.clone());
+    [
+        (newest != latest).then_some(newest),
+        Some(latest),
+        (registers_newest != registers).then_some(registers_newest),
+        Some(registers),
+        (returns_newest != returns).then_some(returns_newest),
+        Some(returns),
+        (panic_newest != panic).then_some(panic_newest),
+        Some(panic),
+        (managed_newest != managed).then_some(managed_newest),
+        Some(managed),
+        (bounds_newest != bounds).then_some(bounds_newest),
+        Some(bounds),
+        (provenance_newest != provenance).then_some(provenance_newest),
+        Some(provenance),
+        (flat_newest != flat).then_some(flat_newest),
+        Some(flat),
+        (aligned_newest != aligned).then_some(aligned_newest),
+        Some(aligned),
+        (padded_newest != padded).then_some(padded_newest),
+        Some(padded),
+        (frames_newest != frames).then_some(frames_newest),
+        Some(frames),
+        (grouped_newest != grouped).then_some(grouped_newest),
+        Some(grouped),
+        (tails_newest != tails).then_some(tails_newest),
+        Some(tails),
+        (proofs_newest != proofs).then_some(proofs_newest),
+        Some(proofs),
+        (spills_newest != spills).then_some(spills_newest),
+        Some(spills),
+        (inputs_newest != inputs).then_some(inputs_newest),
+        Some(inputs),
+        (argument_newest != argument).then_some(argument_newest),
+        Some(argument),
+        (previous_newest != previous).then_some(previous_newest),
+        Some(previous),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(loads_read_once_and_older_keys(key))
+}
+
 fn loads_read_once_and_older_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
     let newest = loads_read_once_newest_key(key.clone());
     let latest = loads_read_once_semantic_key(key.clone());
@@ -3217,38 +4090,58 @@ fn valid_c_and_older_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
 fn pair_results_and_older_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
     let newest = pair_results_newest_key(key.clone());
     let latest = pair_results_semantic_key(key.clone());
-    let mba_add = mba_add_semantic_key(key.clone());
+    let static_jump_targets = static_jump_targets_semantic_key(key.clone());
     [
         (newest != latest).then_some(newest),
-        (latest != mba_add).then_some(latest),
+        (latest != static_jump_targets).then_some(latest),
     ]
     .into_iter()
     .flatten()
-    .chain(mba_add_and_older_keys(key))
+    .chain(static_jump_targets_and_older_keys(key))
 }
 
 /// The keys of plans made before the pair-results layer, the newest first:
 /// for each layer its v125 plan (the key with the discovery marker), then
 /// its key.
-fn mba_add_and_older_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
-    let newest = mba_add_newest_key(key.clone());
-    let latest = mba_add_semantic_key(key.clone());
+fn static_jump_targets_and_older_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
+    let newest = static_jump_targets_newest_key(key.clone());
+    let latest = static_jump_targets_semantic_key(key.clone());
+    let tail_targets = indirect_tail_targets_semantic_key(key.clone());
+    let tail_targets_marked = indirect_tail_targets_newest_key(key.clone());
+    let strict_proofs = strict_callee_proofs_semantic_key(key.clone());
+    let strict_proofs_marked = strict_callee_proofs_newest_key(key.clone());
+    let bases = callee_saved_table_bases_semantic_key(key.clone());
+    let bases_marked = callee_saved_table_bases_newest_key(key.clone());
+    let preserved = callee_preserved_regs_semantic_key(key.clone());
+    let preserved_marked = callee_preserved_regs_newest_key(key.clone());
+    let unread = unread_unknown_bits_semantic_key(key.clone());
+    let unread_marked = unread_unknown_bits_newest_key(key.clone());
+    let strict = strict_shown_arity_semantic_key(key.clone());
+    let strict_marked = strict_shown_arity_newest_key(key.clone());
+    let shown = shown_arity_semantic_key(key.clone());
+    let shown_marked = shown_arity_newest_key(key.clone());
+    let recorded = recorded_answers_semantic_key(key.clone());
+    let recorded_marked = recorded_answers_newest_key(key.clone());
+    let recorded_v1 = recorded_answers_on_float_results_semantic_key(key.clone());
+    let recorded_v1_marked = recorded_answers_on_float_results_newest_key(key.clone());
+    let float_results_v1 = aapcs64_float_results_v1_semantic_key(key.clone());
+    let float_results_v1_marked = aapcs64_float_results_v1_newest_key(key.clone());
+    let mba_add = mba_add_semantic_key(key.clone());
+    let mba_add_marked = mba_add_newest_key(key.clone());
     let use_types = use_types_semantic_key(key.clone());
-    [
-        (newest != latest).then_some(newest),
-        (latest != use_types).then_some(latest),
-    ]
-    .into_iter()
-    .flatten()
-    .chain(use_types_and_older_keys(key))
-}
-
-/// The keys of plans made before the mixed Boolean-arithmetic layer, the
-/// newest first: for each layer its v125 plan (the key with the discovery
-/// marker), then its key.
-fn use_types_and_older_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
-    let newest = use_types_newest_key(key.clone());
-    let latest = use_types_semantic_key(key.clone());
+    let use_types_marked = use_types_newest_key(key.clone());
+    let extended_abi_arity = extended_abi_arity_semantic_key(key.clone());
+    let extended_abi_arity_marked = extended_abi_arity_newest_key(key.clone());
+    let var_storage = var_storage_semantic_key(key.clone());
+    let var_storage_marked = var_storage_newest_key(key.clone());
+    let merged_exits = merged_exits_semantic_key(key.clone());
+    let merged_exits_marked = merged_exits_newest_key(key.clone());
+    let sliced_strings = sliced_strings_semantic_key(key.clone());
+    let sliced_strings_marked = sliced_strings_newest_key(key.clone());
+    let callee_arity = callee_arity_semantic_key(key.clone());
+    let callee_arity_marked = callee_arity_newest_key(key.clone());
+    let field_types = field_types_semantic_key(key.clone());
+    let field_types_marked = field_types_newest_key(key.clone());
     let return_types = return_types_semantic_key(key.clone());
     let return_types_marked = return_types_newest_key(key.clone());
     let names = names_semantic_key(key.clone());
@@ -3284,8 +4177,80 @@ fn use_types_and_older_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey>
     let prior = with_aarch64_signed_add(explicit.clone());
     [
         (newest != latest).then_some(newest),
-        (latest != return_types).then_some(latest),
-        // A v125 plan made before the use-types layer: the return-types
+        (latest != tail_targets).then_some(latest),
+        // A v125 plan of the indirect-tail-targets layer made before the
+        // static jump targets: its key with the discovery marker.
+        (tail_targets_marked != tail_targets).then_some(tail_targets_marked),
+        (tail_targets != strict_proofs).then_some(tail_targets),
+        // A v125 plan of the strict callee proofs layer made before the
+        // indirect tail targets: its key with the discovery marker.
+        (strict_proofs_marked != strict_proofs).then_some(strict_proofs_marked),
+        (strict_proofs != bases).then_some(strict_proofs),
+        // A v125 plan of the callee-saved table-bases layer made before the
+        // strict callee proofs: its key with the discovery marker.
+        (bases_marked != bases).then_some(bases_marked),
+        (bases != preserved).then_some(bases),
+        // A v125 plan of the callee-preserved-registers layer made before
+        // callee-saved table bases: its key with the discovery marker.
+        (preserved_marked != preserved).then_some(preserved_marked),
+        (preserved != unread).then_some(preserved),
+        // A v125 plan of the unread-unknown-bits layer made before
+        // callee-preserved registers: its key with the discovery marker.
+        (unread_marked != unread).then_some(unread_marked),
+        (unread != strict).then_some(unread),
+        // A v125 plan of the strict shown-arity layer made before unread
+        // unknown bits left the text: its key with the discovery marker.
+        (strict_marked != strict).then_some(strict_marked),
+        (strict != shown).then_some(strict),
+        // A v125 plan of the shown-arity layer made before the strict rules:
+        // its key with the discovery marker.
+        (shown_marked != shown).then_some(shown_marked),
+        (shown != recorded).then_some(shown),
+        // A v125 plan of the recorded-answers layer made before the shown
+        // arity: its key with the discovery marker.
+        (recorded_marked != recorded).then_some(recorded_marked),
+        (recorded != recorded_v1).then_some(recorded),
+        // A v125 plan, which kept the recorded answers under
+        // bit 83: its key with the discovery marker.
+        (recorded_v1_marked != recorded_v1).then_some(recorded_v1_marked),
+        (recorded_v1 != float_results_v1).then_some(recorded_v1),
+        // A v125 plan of the AAPCS64 floating-point results layer made before
+        // the recorded answers: its key with the discovery marker.
+        (float_results_v1_marked != float_results_v1).then_some(float_results_v1_marked),
+        (float_results_v1 != mba_add).then_some(float_results_v1),
+        // A v125 plan made before the AAPCS64 floating-point results layer:
+        // the mixed Boolean-arithmetic key with the discovery marker.
+        (mba_add_marked != mba_add).then_some(mba_add_marked),
+        (mba_add != use_types).then_some(mba_add),
+        // A v125 plan made before the mixed Boolean-arithmetic layer: the
+        // use-types key with the discovery marker.
+        (use_types_marked != use_types).then_some(use_types_marked),
+        (use_types != extended_abi_arity).then_some(use_types),
+        // A v125 plan made before the use-types layer: the extended ABI
+        // arity key with the discovery marker.
+        (extended_abi_arity_marked != extended_abi_arity).then_some(extended_abi_arity_marked),
+        (extended_abi_arity != var_storage).then_some(extended_abi_arity),
+        // A v125 plan made before the extended Go ABI and noreturn callee-arity
+        // layer: the variable-storage key with the discovery marker.
+        (var_storage_marked != var_storage).then_some(var_storage_marked),
+        (var_storage != merged_exits).then_some(var_storage),
+        // A v125 plan made before the variable-storage layer: the merged-exits
+        // key with the discovery marker.
+        (merged_exits_marked != merged_exits).then_some(merged_exits_marked),
+        (merged_exits != sliced_strings).then_some(merged_exits),
+        // A v125 plan made before the merged-exits layer: the sliced-strings
+        // key with the discovery marker.
+        (sliced_strings_marked != sliced_strings).then_some(sliced_strings_marked),
+        (sliced_strings != callee_arity).then_some(sliced_strings),
+        // A v125 plan made before the sliced-strings layer: the callee-arity
+        // key with the discovery marker.
+        (callee_arity_marked != callee_arity).then_some(callee_arity_marked),
+        (callee_arity != field_types).then_some(callee_arity),
+        // A v125 plan made before the callee-arity layer: the field-types
+        // key with the discovery marker.
+        (field_types_marked != field_types).then_some(field_types_marked),
+        (field_types != return_types).then_some(field_types),
+        // A v125 plan made before the field-types layer: the return-types
         // key with the discovery marker.
         (return_types_marked != return_types).then_some(return_types_marked),
         (return_types != names).then_some(return_types),
@@ -3372,11 +4337,9 @@ fn profile(name: &str) -> ProfileKey {
         | ELF_X64_NORETURN_CLOSURE_SWEEP_PROFILE
         | ELF_X64_PLT_EXPORTS_SWEEP_PROFILE
         | ELF_X64_UNOPTIMIZED_DISPATCH_SWEEP_PROFILE
-        | ELF_X64_SIGNED_DISPATCH_SWEEP_PROFILE
         | ELF_X64_SHIFTED_DISPATCH_SWEEP_PROFILE
         | ELF_AARCH64_NORETURN_CLOSURE_SWEEP_PROFILE
-        | ELF_AARCH64_PLT_EXPORTS_SWEEP_PROFILE
-        | ELF_AARCH64_LINUX_SYSCALLS_SWEEP_PROFILE => crate::ir::AARCH64_PE_GAPS_IR_SCHEMA_VERSION,
+        | ELF_AARCH64_PLT_EXPORTS_SWEEP_PROFILE => crate::ir::AARCH64_PE_GAPS_IR_SCHEMA_VERSION,
         MACHO_AARCH64_SYSTEM_SWEEP_PROFILE
         | THIN_MACHO_AARCH64_SYSTEM_SWEEP_PROFILE
         | MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE
@@ -3395,13 +4358,36 @@ fn profile(name: &str) -> ProfileKey {
         | PE_X64_RESOURCE_CALLS_SWEEP_PROFILE
         | PE_X64_DISPATCH_FORMS_SWEEP_PROFILE
         | PE_X64_TOLERANT_DIRECTORY_SWEEP_PROFILE
-        | PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE
         | PE_X64_NORETURN_CLOSURE_SWEEP_PROFILE
         | PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE
         | PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE => {
             crate::ir::X86_PACKED_CONVERT_IR_SCHEMA_VERSION
         }
-        PE_AARCH64_SWEEP_PROFILE => crate::ir::AARCH64_PE_GAPS_IR_SCHEMA_VERSION,
+        PE_X64_SIMD_SWEEP_PROFILE
+        | ELF_X64_SIMD_SWEEP_PROFILE
+        | ELF_X64_JUMP_TABLE_SWEEP_PROFILE => crate::ir::X86_SIMD_IR_SCHEMA_VERSION,
+        PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE
+        | ELF_X64_SIGNED_DISPATCH_SWEEP_PROFILE
+        | PE_X64_AVX512_X87_SWEEP_PROFILE
+        | PE_X64_LARGE_DIRECTORY_AVX_SWEEP_PROFILE
+        | ELF_X64_AVX512_X87_SWEEP_PROFILE
+        | ELF_X64_TRAP_NORETURN_SWEEP_PROFILE
+        | ELF_X64_STRICT_TRAP_SWEEP_PROFILE
+        | ELF_X64_RUST_TABLES_SWEEP_PROFILE
+        | ELF_X64_ROW_BOUNDS_SWEEP_PROFILE
+        | ELF_X64_STRICT_TABLES_SWEEP_PROFILE
+        | ELF_X64_BOUNDED_DISPATCH_SWEEP_PROFILE => crate::ir::X86_AVX512_X87_IR_SCHEMA_VERSION,
+        PE_AARCH64_SWEEP_PROFILE | ELF_AARCH64_NEON_SWEEP_PROFILE => {
+            crate::ir::AARCH64_PE_GAPS_IR_SCHEMA_VERSION
+        }
+        ELF_AARCH64_LINUX_SYSCALLS_SWEEP_PROFILE
+        | ELF_AARCH64_BOUNDED_SWEEP_PROFILE
+        | ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE
+        | ELF_AARCH64_TRAP_NORETURN_SWEEP_PROFILE
+        | ELF_AARCH64_STRICT_TRAP_SWEEP_PROFILE
+        | ELF_AARCH64_STRICT_CLOSURE_SWEEP_PROFILE => {
+            crate::ir::AARCH64_BOUNDED_OPAQUE_IR_SCHEMA_VERSION
+        }
         PE_I386_ABI_SWEEP_PROFILE => crate::ir::I386_ABI_IR_SCHEMA_VERSION,
         PE_I386_IMPORT_THUNKS_SWEEP_PROFILE => crate::ir::AARCH64_PE_GAPS_IR_SCHEMA_VERSION,
         MACHO_READABLE_SWEEP_PROFILE => crate::ir::AARCH64_AES_IR_SCHEMA_VERSION,
@@ -3496,11 +4482,9 @@ fn profile(name: &str) -> ProfileKey {
         | ELF_X64_NORETURN_CLOSURE_SWEEP_PROFILE
         | ELF_X64_PLT_EXPORTS_SWEEP_PROFILE
         | ELF_X64_UNOPTIMIZED_DISPATCH_SWEEP_PROFILE
-        | ELF_X64_SIGNED_DISPATCH_SWEEP_PROFILE
         | ELF_X64_SHIFTED_DISPATCH_SWEEP_PROFILE
         | ELF_AARCH64_NORETURN_CLOSURE_SWEEP_PROFILE
-        | ELF_AARCH64_PLT_EXPORTS_SWEEP_PROFILE
-        | ELF_AARCH64_LINUX_SYSCALLS_SWEEP_PROFILE => {
+        | ELF_AARCH64_PLT_EXPORTS_SWEEP_PROFILE => {
             semantic_profiles::with_readable(semantic_profiles::system_float_values())
         }
         MACHO_AARCH64_SYSTEM_SWEEP_PROFILE | MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE => {
@@ -3529,15 +4513,20 @@ fn profile(name: &str) -> ProfileKey {
         PE_X64_CARRIED_LOAD_SWEEP_PROFILE => {
             semantic_profiles::with_readable(semantic_profiles::x86_carried_load())
         }
-        PE_AARCH64_SWEEP_PROFILE => {
+        PE_AARCH64_SWEEP_PROFILE | ELF_AARCH64_NEON_SWEEP_PROFILE => {
             semantic_profiles::with_readable(semantic_profiles::aarch64_pe_gaps())
+        }
+        ELF_AARCH64_LINUX_SYSCALLS_SWEEP_PROFILE
+        | ELF_AARCH64_BOUNDED_SWEEP_PROFILE
+        | ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE
+        | ELF_AARCH64_TRAP_NORETURN_SWEEP_PROFILE
+        | ELF_AARCH64_STRICT_TRAP_SWEEP_PROFILE
+        | ELF_AARCH64_STRICT_CLOSURE_SWEEP_PROFILE => {
+            semantic_profiles::with_readable(semantic_profiles::aarch64_bounded_opaque())
         }
         PE_I386_ABI_SWEEP_PROFILE => {
             semantic_profiles::with_readable(semantic_profiles::i386_abi())
         }
-        // The row-84 dispatcher: its readable twin keeps row 79 for a
-        // function without a direct call, and every other graph's earlier
-        // selection.
         PE_I386_IMPORT_THUNKS_SWEEP_PROFILE => {
             semantic_profiles::with_readable(semantic_profiles::pe_i386_import_thunks())
         }
@@ -3547,11 +4536,28 @@ fn profile(name: &str) -> ProfileKey {
         PE_X64_RESOURCE_CALLS_SWEEP_PROFILE
         | PE_X64_DISPATCH_FORMS_SWEEP_PROFILE
         | PE_X64_TOLERANT_DIRECTORY_SWEEP_PROFILE
-        | PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE
         | PE_X64_NORETURN_CLOSURE_SWEEP_PROFILE
         | PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE
         | PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE => {
             semantic_profiles::with_readable(semantic_profiles::pe_resource_calls())
+        }
+        PE_X64_SIMD_SWEEP_PROFILE
+        | ELF_X64_SIMD_SWEEP_PROFILE
+        | ELF_X64_JUMP_TABLE_SWEEP_PROFILE => {
+            semantic_profiles::with_readable(semantic_profiles::x86_simd())
+        }
+        PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE
+        | ELF_X64_SIGNED_DISPATCH_SWEEP_PROFILE
+        | PE_X64_AVX512_X87_SWEEP_PROFILE
+        | PE_X64_LARGE_DIRECTORY_AVX_SWEEP_PROFILE
+        | ELF_X64_AVX512_X87_SWEEP_PROFILE
+        | ELF_X64_TRAP_NORETURN_SWEEP_PROFILE
+        | ELF_X64_STRICT_TRAP_SWEEP_PROFILE
+        | ELF_X64_RUST_TABLES_SWEEP_PROFILE
+        | ELF_X64_ROW_BOUNDS_SWEEP_PROFILE
+        | ELF_X64_STRICT_TABLES_SWEEP_PROFILE
+        | ELF_X64_BOUNDED_DISPATCH_SWEEP_PROFILE => {
+            semantic_profiles::with_readable(semantic_profiles::x86_avx512_x87())
         }
         MACHO_READABLE_SWEEP_PROFILE => {
             semantic_profiles::with_readable(semantic_profiles::aarch64_aes_dispatch())
@@ -3662,6 +4668,24 @@ fn profile(name: &str) -> ProfileKey {
                 | PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE
                 | PE_X64_NORETURN_CLOSURE_SWEEP_PROFILE
                 | PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE
+                | PE_X64_SIMD_SWEEP_PROFILE
+                | ELF_X64_SIMD_SWEEP_PROFILE
+                | ELF_AARCH64_NEON_SWEEP_PROFILE
+                | ELF_X64_JUMP_TABLE_SWEEP_PROFILE
+                | ELF_AARCH64_BOUNDED_SWEEP_PROFILE
+                | PE_X64_AVX512_X87_SWEEP_PROFILE
+                | PE_X64_LARGE_DIRECTORY_AVX_SWEEP_PROFILE
+                | ELF_X64_AVX512_X87_SWEEP_PROFILE
+                | ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE
+                | ELF_X64_TRAP_NORETURN_SWEEP_PROFILE
+                | ELF_AARCH64_TRAP_NORETURN_SWEEP_PROFILE
+                | ELF_X64_STRICT_TRAP_SWEEP_PROFILE
+                | ELF_X64_RUST_TABLES_SWEEP_PROFILE
+                | ELF_X64_ROW_BOUNDS_SWEEP_PROFILE
+                | ELF_X64_STRICT_TABLES_SWEEP_PROFILE
+                | ELF_X64_BOUNDED_DISPATCH_SWEEP_PROFILE
+                | ELF_AARCH64_STRICT_TRAP_SWEEP_PROFILE
+                | ELF_AARCH64_STRICT_CLOSURE_SWEEP_PROFILE
                 | PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE
                 | READABLE_SWEEP_PROFILE
                 | ELF_X64_FLOAT_VALUES_SWEEP_PROFILE
@@ -3718,6 +4742,17 @@ fn profile(name: &str) -> ProfileKey {
         discovery: None,
         user_definitions: None,
     }
+}
+
+/// The semantic profile that renders the functions of a plan: the one its
+/// key pins, or for a plan under bit 83 with the
+/// recorded-answers digest, the recorded-answers twin that keeps that
+/// build's rules (`callees::rendering_profile`).
+fn rendering_profile_of(profile: Option<&ProfileKey>) -> &'static SemanticProfile {
+    crate::decompile::callees::rendering_profile(
+        semantic_profile_of(profile),
+        profile.and_then(|profile| profile.callee_sources.as_deref()),
+    )
 }
 
 /// The semantic profile a stored sweep profile pins. Only a native profile
@@ -5321,6 +6356,22 @@ struct CandidateContext {
     attach_fault: AtomicBool,
 }
 
+/// Reusable per-worker scratch buffers shared across consecutive candidates.
+/// Call [`Self::reset_capped`] after every candidate so a giant function cannot
+/// pin oversized heap buffers on a worker thread.
+#[derive(Default)]
+struct WorkerScratch {
+    analysis: AnalysisScratch,
+    decompile: DecompileScratch,
+}
+
+impl WorkerScratch {
+    fn reset_capped(&mut self) {
+        self.analysis.reset_capped();
+        self.decompile.reset_capped();
+    }
+}
+
 /// Packs encoded for the batch container that a result row will pin.
 type StagedPacks = Vec<batch_pack::Staged>;
 
@@ -5468,6 +6519,7 @@ impl CandidateContext {
     /// With `staging`, new packs are encoded into it for the batch container
     /// of the candidate's result row instead of being published as files of
     /// their own. They belong to the row of a `Row` outcome only.
+    #[allow(clippy::too_many_arguments)]
     fn analyze(
         &self,
         image: &Image,
@@ -5477,6 +6529,7 @@ impl CandidateContext {
         staging: Option<&mut StagedPacks>,
         fresh_text: Option<&mut Option<export::FreshText>>,
         callee_names: Option<&SweepCalleeNames>,
+        scratch: Option<&mut WorkerScratch>,
     ) -> CandidateOutcome {
         if let Some(cause) = self.input_failed.get() {
             return CandidateOutcome::InputFailed(cause.clone());
@@ -5501,7 +6554,7 @@ impl CandidateContext {
             .as_ref()
             .and_then(|in_flight| in_flight.begin(index));
         let outcome = sweep_results::isolate(|| {
-            analyze_candidate(
+            analyze_candidate_with_scratch(
                 self,
                 image,
                 index,
@@ -5510,6 +6563,7 @@ impl CandidateContext {
                 staging,
                 fresh_text,
                 callee_names,
+                scratch,
             )
         })
         .unwrap_or_else(|diagnostic| {
@@ -5539,10 +6593,26 @@ impl CandidateContext {
     }
 }
 
-/// Candidates per claim chunk of a sealed-plan sweep (profiles v46 and
-/// later): chunk `k` holds candidates `k * CLAIM_CHUNK ..`. See
-/// [`SweepRunner::claim_pending`].
-const CLAIM_CHUNK: usize = sweep_results::MAX_BATCH_ROWS;
+/// Candidates per claim chunk on small sealed-plan sweeps (`< 2,048`
+/// candidates): matches one batch file (`MAX_BATCH_ROWS = 32`).
+const SMALL_CLAIM_CHUNK: usize = sweep_results::MAX_BATCH_ROWS;
+/// Candidates per claim chunk on large sealed-plan sweeps (`>= 2,048`
+/// candidates): aligned with one contiguous run file (`MAX_RUN_ROWS = 256`)
+/// to cut `claims/chunk-*.lock` files and directory scans by 8x.
+const LARGE_CLAIM_CHUNK: usize = sweep_results::MAX_RUN_ROWS;
+/// Candidate threshold at which large-sweep claim chunks and publication
+/// groups activate.
+const LARGE_SWEEP_CANDIDATES: usize = 2048;
+
+/// Deterministic claim-chunk size for a sweep with `candidate_count` rows, so
+/// every concurrent runner on the same sealed sweep agrees on chunk boundaries.
+pub(crate) const fn claim_chunk_size_for(candidate_count: usize) -> usize {
+    if candidate_count >= LARGE_SWEEP_CANDIDATES {
+        LARGE_CLAIM_CHUNK
+    } else {
+        SMALL_CLAIM_CHUNK
+    }
+}
 
 /// The lock on one claim chunk's file, shared by every claim this runner
 /// took under it in one claim call.
@@ -5767,7 +6837,28 @@ impl SweepRunner {
         batch_pack::forget_binary_listing(root, &manifest.binary_id)?;
         let summary = initial_progress(&manifest);
         let addresses = manifest.addresses(root, &directory, 0..manifest.candidate_count())?;
-        let writable = manifest.profile.as_ref() == Some(&current_profile())
+        let known = manifest.profile.as_ref() == Some(&current_profile())
+            || manifest.profile.as_ref() == Some(&profile(PE_X64_SIMD_SWEEP_PROFILE))
+            || manifest.profile.as_ref() == Some(&profile(ELF_X64_SIMD_SWEEP_PROFILE))
+            || manifest.profile.as_ref() == Some(&profile(ELF_AARCH64_NEON_SWEEP_PROFILE))
+            || manifest.profile.as_ref() == Some(&profile(ELF_X64_JUMP_TABLE_SWEEP_PROFILE))
+            || manifest.profile.as_ref() == Some(&profile(ELF_AARCH64_BOUNDED_SWEEP_PROFILE))
+            || manifest.profile.as_ref()
+                == Some(&profile(ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE))
+            || manifest.profile.as_ref()
+                == Some(&profile(PE_X64_LARGE_DIRECTORY_AVX_SWEEP_PROFILE))
+            || manifest.profile.as_ref() == Some(&profile(PE_X64_AVX512_X87_SWEEP_PROFILE))
+            || manifest.profile.as_ref() == Some(&profile(ELF_X64_AVX512_X87_SWEEP_PROFILE))
+            || manifest.profile.as_ref() == Some(&profile(ELF_X64_TRAP_NORETURN_SWEEP_PROFILE))
+            || manifest.profile.as_ref() == Some(&profile(ELF_X64_STRICT_TRAP_SWEEP_PROFILE))
+            || manifest.profile.as_ref() == Some(&profile(ELF_X64_RUST_TABLES_SWEEP_PROFILE))
+            || manifest.profile.as_ref() == Some(&profile(ELF_X64_STRICT_TABLES_SWEEP_PROFILE))
+            || manifest.profile.as_ref() == Some(&profile(ELF_X64_BOUNDED_DISPATCH_SWEEP_PROFILE))
+            || manifest.profile.as_ref() == Some(&profile(ELF_X64_ROW_BOUNDS_SWEEP_PROFILE))
+            || manifest.profile.as_ref()
+                == Some(&profile(ELF_AARCH64_STRICT_CLOSURE_SWEEP_PROFILE))
+            || manifest.profile.as_ref() == Some(&profile(ELF_AARCH64_STRICT_TRAP_SWEEP_PROFILE))
+            || manifest.profile.as_ref() == Some(&profile(ELF_AARCH64_TRAP_NORETURN_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(PE_X64_ANY_SIZE_DIRECTORY_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(ARM32_ELF_CORE_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(PE_X64_TOLERANT_DIRECTORY_SWEEP_PROFILE))
@@ -5934,11 +7025,33 @@ impl SweepRunner {
                         || *key == names_newest_key(profile(&key.name))
                         || *key == return_types_semantic_key(profile(&key.name))
                         || *key == return_types_newest_key(profile(&key.name))
-                        || *key == use_types_semantic_key(profile(&key.name))
-                        || *key == use_types_newest_key(profile(&key.name))
-                        || *key == mba_add_semantic_key(profile(&key.name))
-                        || *key == mba_add_newest_key(profile(&key.name))
-                        || *key == pair_results_semantic_key(profile(&key.name))
+                        || *key == field_types_semantic_key(profile(&key.name))
+                        || *key == field_types_newest_key(profile(&key.name))
+                        || *key == callee_arity_semantic_key(profile(&key.name))
+                        || *key == callee_arity_newest_key(profile(&key.name))
+                        || *key == sliced_strings_semantic_key(profile(&key.name))
+                        || *key == sliced_strings_newest_key(profile(&key.name))
+                        || *key == merged_exits_semantic_key(profile(&key.name))
+                        || *key == merged_exits_newest_key(profile(&key.name))
+                        // Preserve the semantic profile, callee digest and analyzer
+                        // of every resumed plan.
+                        || *key == recorded_answers_semantic_key(profile(&key.name))
+                        || *key == recorded_answers_newest_key(profile(&key.name))
+                        || *key == shown_arity_semantic_key(profile(&key.name))
+                        || *key == shown_arity_newest_key(profile(&key.name))
+                        || *key == strict_shown_arity_semantic_key(profile(&key.name))
+                        || *key == strict_shown_arity_newest_key(profile(&key.name))
+                        || *key == unread_unknown_bits_semantic_key(profile(&key.name))
+                        || *key == unread_unknown_bits_newest_key(profile(&key.name))
+                        || *key == callee_preserved_regs_semantic_key(profile(&key.name))
+                        || *key == callee_preserved_regs_newest_key(profile(&key.name))
+                        || *key == callee_saved_table_bases_semantic_key(profile(&key.name))
+                        || *key == callee_saved_table_bases_newest_key(profile(&key.name))
+                        || *key == strict_callee_proofs_semantic_key(profile(&key.name))
+                        || *key == strict_callee_proofs_newest_key(profile(&key.name))
+                        || *key == indirect_tail_targets_semantic_key(profile(&key.name))
+                        || *key == indirect_tail_targets_newest_key(profile(&key.name))
+|| *key == pair_results_semantic_key(profile(&key.name))
                         || *key == pair_results_newest_key(profile(&key.name))
                         || *key == valid_c_semantic_key(profile(&key.name))
                         || *key == valid_c_newest_key(profile(&key.name))
@@ -5950,6 +7063,42 @@ impl SweepRunner {
                         || *key == unoptimized_switches_newest_key(profile(&key.name))
                         || *key == loads_read_once_semantic_key(profile(&key.name))
                         || *key == loads_read_once_newest_key(profile(&key.name))
+                        || *key == strict_tables_semantic_key(profile(&key.name))
+                        || *key == strict_tables_newest_key(profile(&key.name))
+                        || *key == argument_semantic_key(profile(&key.name))
+                        || *key == argument_newest_key(profile(&key.name))
+                        || *key == go_input_semantic_key(profile(&key.name))
+                        || *key == go_input_newest_key(profile(&key.name))
+                        || *key == go_spill_semantic_key(profile(&key.name))
+                        || *key == go_spill_newest_key(profile(&key.name))
+                        || *key == call_proof_semantic_key(profile(&key.name))
+                        || *key == call_proof_newest_key(profile(&key.name))
+                        || *key == go_tail_semantic_key(profile(&key.name))
+                        || *key == input_proof_key(profile(&key.name))
+                        || *key == input_proof_newest_key(profile(&key.name))
+                        || *key == go_frame_key(profile(&key.name))
+                        || *key == go_frame_newest_key(profile(&key.name))
+                        || *key == padded_spill_key(profile(&key.name))
+                        || *key == padded_spill_newest_key(profile(&key.name))
+                        || *key == aligned_restart_key(profile(&key.name))
+                        || *key == aligned_restart_newest_key(profile(&key.name))
+                        || *key == flat_trace_key(profile(&key.name))
+                        || *key == flat_trace_newest_key(profile(&key.name))
+                        || *key == frame_provenance_key(profile(&key.name))
+                        || *key == frame_provenance_newest_key(profile(&key.name))
+                        || *key == bounds_registers_key(profile(&key.name))
+                        || *key == bounds_registers_newest_key(profile(&key.name))
+                        || *key == register_returns_key(profile(&key.name))
+                        || *key == register_returns_newest_key(profile(&key.name))
+                        || *key == panic_bounds_key(profile(&key.name))
+                        || *key == panic_bounds_newest_key(profile(&key.name))
+                        || *key == managed_key(profile(&key.name))
+                        || *key == managed_newest_key(profile(&key.name))
+                        || *key == frame_bounds_key(profile(&key.name))
+                        || *key == frame_bounds_newest_key(profile(&key.name))
+                        || *key == go_tail_newest_key(profile(&key.name))
+                        || *key == managed_semantic_key(profile(&key.name))
+                        || *key == managed_semantic_newest_key(profile(&key.name))
                         || *key == explicit_operands_semantic_key(profile(&key.name))
                         || *key == explicit_operands_newest_key(profile(&key.name))
                         || *key == called_starts_semantic_key(profile(&key.name))
@@ -5982,6 +7131,7 @@ impl SweepRunner {
                         || *key == newest_key_for_snapshot(&key.name, true)
                         || *key == newest_key(profile(&key.name)))
             });
+        let writable = known && !under_retired_rules(manifest.profile.as_ref());
         let batched = manifest.has_batch_results();
         let analysis_profile = match manifest.profile_version.as_deref() {
             Some(MACHO_EARLY_STACK_FAILURE_SWEEP_PROFILE) => {
@@ -6116,7 +7266,35 @@ impl SweepRunner {
             // directory under one rule, the unoptimized, masked and shifted
             // dispatch forms on every image (PR #54, issue #16), and the
             // no-return closure.
-            Some(PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE) => AnalysisProfile::Current,
+            Some(ELF_X64_BOUNDED_DISPATCH_SWEEP_PROFILE) => AnalysisProfile::PreStrictTables,
+            // `Current` before ELF x86-64 unguarded tables stopped at the
+            // next table of the image and took bounds for their rows (v200).
+            Some(ELF_X64_RUST_TABLES_SWEEP_PROFILE) => AnalysisProfile::PreRowBounds,
+            // `Current` before ELF x86-64 unguarded tables read their rows
+            // under the proved rules (v199).
+            Some(ELF_X64_STRICT_TRAP_SWEEP_PROFILE) => AnalysisProfile::PreRustTables,
+            // `Current` before ELF x86-64 noreturn proofs took only a trap
+            // that never returns or `int3` padding after a call (v197) and
+            // ELF AArch64 callee summaries read every warning positively
+            // (v198).
+            Some(ELF_X64_TRAP_NORETURN_SWEEP_PROFILE | ELF_AARCH64_TRAP_NORETURN_SWEEP_PROFILE) => {
+                AnalysisProfile::PreStrictTraps
+            }
+            // `Current` before ELF x86-64 noreturn proofs accepted a trap
+            // after a call (v195) and ELF AArch64 callee summaries checked
+            // their traps (v196).
+            Some(
+                ELF_X64_JUMP_TABLE_SWEEP_PROFILE
+                | ELF_X64_AVX512_X87_SWEEP_PROFILE
+                | ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE,
+            ) => AnalysisProfile::PreTrapNoReturn,
+
+Some(ELF_AARCH64_NEON_SWEEP_PROFILE) => AnalysisProfile::PreAarch64CalleeEffects,
+Some(ELF_AARCH64_BOUNDED_SWEEP_PROFILE) => AnalysisProfile::PreAarch64CalleeEffectsV2,
+Some(ELF_X64_ROW_BOUNDS_SWEEP_PROFILE | ELF_AARCH64_STRICT_TRAP_SWEEP_PROFILE) => AnalysisProfile::PreElfClosure,
+Some(PE_X64_SIMD_SWEEP_PROFILE | PE_X64_AVX512_X87_SWEEP_PROFILE) => AnalysisProfile::PrePeAnySizeDirectory,
+Some(PE_X64_LARGE_DIRECTORY_AVX_SWEEP_PROFILE) => AnalysisProfile::PeAnySizeDirectory,
+Some(PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE | ELF_X64_STRICT_TABLES_SWEEP_PROFILE | ELF_AARCH64_STRICT_CLOSURE_SWEEP_PROFILE) => AnalysisProfile::Current,
             // v144 and v145 predate sign extension for shifted dispatches.
             Some(PE_X64_NORETURN_CLOSURE_SWEEP_PROFILE | ELF_X64_SHIFTED_DISPATCH_SWEEP_PROFILE) => {
                 AnalysisProfile::PreSignedDispatch
@@ -6156,6 +7334,7 @@ impl SweepRunner {
                 | ELF_X64_FLOAT_VALUES_SWEEP_PROFILE
                 | ELF_AARCH64_SYSTEM_FLOAT_VALUES_SWEEP_PROFILE
                 | ELF_AARCH64_SYSTEM_SWEEP_PROFILE
+                | ELF_X64_SIMD_SWEEP_PROFILE
                 | PE_X64_VEX_EXTRACT_SWEEP_PROFILE
                 | MACHO_SELECTOR_TAIL_SWEEP_PROFILE
                 | MACHO_ARC_SWEEP_PROFILE
@@ -6236,7 +7415,7 @@ impl SweepRunner {
             Some(LEGACY_V14_SWEEP_PROFILE) => AnalysisProfile::X86Tables,
             _ => AnalysisProfile::Direct,
         };
-        let semantic_profile = semantic_profile_of(manifest.profile.as_ref());
+        let semantic_profile = rendering_profile_of(manifest.profile.as_ref());
         let no_published_candidates = crate::capsule::skip_draft_candidate_cache(root)
             && batched
             && addresses.windows(2).all(|pair| pair[0].0 < pair[1].0)
@@ -6482,6 +7661,10 @@ impl SweepRunner {
         self.batched && self.context.analysis_profile.recovers_function_bounds()
     }
 
+    fn claim_chunk_size(&self) -> usize {
+        claim_chunk_size_for(self.addresses.len())
+    }
+
     fn chunk_path(&self, chunk: usize) -> PathBuf {
         self.directory
             .join("claims")
@@ -6572,9 +7755,10 @@ impl SweepRunner {
         claims: &mut Vec<(Claim, ClaimReservation<'a>)>,
     ) -> Result<()> {
         let count = self.addresses.len();
-        let chunk = *next / CLAIM_CHUNK;
-        let first = chunk * CLAIM_CHUNK;
-        let end = (first + CLAIM_CHUNK).min(count);
+        let claim_chunk = self.claim_chunk_size();
+        let chunk = *next / claim_chunk;
+        let first = chunk * claim_chunk;
+        let end = (first + claim_chunk).min(count);
         let start = *next;
         let (free, reservations) = self.reserve_all_or_none(start, end, completed, wanted);
         if free == 0 {
@@ -6752,7 +7936,7 @@ impl SweepRunner {
         );
         let results = self.directory.join("results");
         if *linked_chunks < batch_count {
-            let staged = sweep_results::stage_compressed_batches(
+            let staged = sweep_results::stage_publication_chunks(
                 &results,
                 rows.chunks(MAX_SWEEP_SLICE_CANDIDATES).skip(*linked_chunks),
             )?;
@@ -6848,6 +8032,7 @@ impl SweepRunner {
         let mut processed = 0;
         if !claims.is_empty() {
             let mut image = None;
+            let mut scratch = WorkerScratch::default();
             let mut rows = Vec::with_capacity(claims.len());
             let mut stopped = None;
             // Every pack of this slice goes to one container, which is made
@@ -6875,9 +8060,21 @@ impl SweepRunner {
                 let candidate = self.addresses[index];
                 let mut packs = StagedPacks::new();
                 let staging = self.containers.then_some(&mut packs);
-                let outcome =
-                    self.context
-                        .analyze(opened, index, candidate, &|| false, staging, None, None);
+                let outcome = self.context.analyze(
+                    opened,
+                    index,
+                    candidate,
+                    &|| false,
+                    staging,
+                    None,
+                    None,
+                    Some(&mut scratch),
+                );
+                if matches!(outcome, CandidateOutcome::Panicked(_)) {
+                    scratch = WorkerScratch::default();
+                } else {
+                    scratch.reset_capped();
+                }
                 match outcome {
                     CandidateOutcome::Row(row) => {
                         (streak, streak_rows) = (0, 0);
@@ -7003,28 +8200,33 @@ impl SweepRunner {
                 Some(image) => image,
                 None => image.insert(open_image()?),
             };
-            let result =
-                match self
-                    .context
-                    .analyze(opened, index, candidate, &|| false, None, None, None)
-                {
-                    CandidateOutcome::Row(row) => row,
-                    CandidateOutcome::Panicked(row) => {
-                        // The panic may have poisoned a lock owned by the image.
-                        image = None;
-                        row
+            let result = match self.context.analyze(
+                opened,
+                index,
+                candidate,
+                &|| false,
+                None,
+                None,
+                None,
+                None,
+            ) {
+                CandidateOutcome::Row(row) => row,
+                CandidateOutcome::Panicked(row) => {
+                    // The panic may have poisoned a lock owned by the image.
+                    image = None;
+                    row
+                }
+                CandidateOutcome::Transient(error) => {
+                    let attempts = sweep_results::record_transient_attempt(&claim);
+                    match self.context.transient_row(attempts, candidate.0, &error) {
+                        Some(row) => row,
+                        None => continue,
                     }
-                    CandidateOutcome::Transient(error) => {
-                        let attempts = sweep_results::record_transient_attempt(&claim);
-                        match self.context.transient_row(attempts, candidate.0, &error) {
-                            Some(row) => row,
-                            None => continue,
-                        }
-                    }
-                    CandidateOutcome::InputFailed(cause) => {
-                        return Err(SweepInputFailed { cause }.into());
-                    }
-                };
+                }
+                CandidateOutcome::InputFailed(cause) => {
+                    return Err(SweepInputFailed { cause }.into());
+                }
+            };
             if result.graph_artifact_id.is_some() {
                 self.sync_function_paths(result.address)?;
             }
@@ -7248,7 +8450,33 @@ fn page_end(offset: usize, limit: usize, total: usize) -> Result<usize> {
 /// owner of its expired deadline has already recorded the candidate.
 const ABANDONED_ANALYSIS: &str = "abandoned after its deadline expired";
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn analyze_candidate(
+    context: &CandidateContext,
+    image: &Image,
+    index: usize,
+    candidate: (u64, Option<ArmMode>),
+    abandoned: &dyn Fn() -> bool,
+    staging: Option<&mut StagedPacks>,
+    fresh_text: Option<&mut Option<export::FreshText>>,
+    callee_names: Option<&SweepCalleeNames>,
+) -> CandidateOutcome {
+    analyze_candidate_with_scratch(
+        context,
+        image,
+        index,
+        candidate,
+        abandoned,
+        staging,
+        fresh_text,
+        callee_names,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_candidate_with_scratch(
     context: &CandidateContext,
     image: &Image,
     index: usize,
@@ -7257,6 +8485,7 @@ fn analyze_candidate(
     mut staging: Option<&mut StagedPacks>,
     fresh_text: Option<&mut Option<export::FreshText>>,
     callee_names: Option<&SweepCalleeNames>,
+    mut scratch: Option<&mut WorkerScratch>,
 ) -> CandidateOutcome {
     let (root, binary_id) = (context.root.as_path(), context.binary_id.as_str());
     let (profile, semantic_profile) = (context.analysis_profile, context.semantic_profile);
@@ -7361,9 +8590,26 @@ fn analyze_candidate(
                 (graph, artifact_id, None)
             }
             None => {
-                let (graph, used) = crate::analysis::analyze_function_tracking_limits(
-                    image, address, limits, profile, arm_mode,
-                );
+                let (graph, used) = match scratch.as_deref_mut() {
+                    Some(scratch) => crate::analysis::limit_use::track(limits, || {
+                        let graph = analyze_function_with_profile_scratch(
+                            image,
+                            address,
+                            limits,
+                            profile,
+                            arm_mode,
+                            &mut scratch.analysis,
+                        );
+                        // Release oversized analysis buffers from giant
+                        // functions before decompilation allocates so peak
+                        // RSS stays max(stage) instead of sum(stages).
+                        scratch.analysis.reset_capped();
+                        graph
+                    }),
+                    None => {
+                        analyze_function_tracking_limits(image, address, limits, profile, arm_mode)
+                    }
+                };
                 let graph = graph?;
                 limit_use = Some(used);
                 result.graph_status = Some(graph.status);
@@ -7494,21 +8740,31 @@ fn analyze_candidate(
             false
         });
         // The answers it gave are stored with the documents derived later.
+        let decompile_scratch = scratch.map(|scratch| &mut scratch.decompile);
         let render_graph = move || {
             let context = pipeline::Context::for_profile(semantic_profile);
-            let (mut output, answers) = match callees {
-                Some(callees) => {
+            let (mut output, answers) = match (callees, decompile_scratch) {
+                (Some(callees), scratch) => {
                     let recording = crate::decomp_store::Recording::for_profile(
                         callees.as_ref(),
                         semantic_profile,
                     );
                     let mut fork = signature
                         .map(|shadow| pipeline::SignatureFork::new(shadow, callees.as_ref()));
-                    let output = pipeline::run_owned_with_signature(
+                    let mut local;
+                    let scratch = match scratch {
+                        Some(s) => s,
+                        None => {
+                            local = Default::default();
+                            &mut local
+                        }
+                    };
+                    let output = pipeline::run_owned_with_signature_scratch(
                         graph,
                         &context,
                         &recording,
                         fork.as_mut(),
+                        scratch,
                     );
                     if let (Some(shadow), Some(answer)) =
                         (signature, fork.and_then(pipeline::SignatureFork::answer))
@@ -7517,7 +8773,16 @@ fn analyze_candidate(
                     }
                     (output, Some(recording.into_log()))
                 }
-                None => (pipeline::run_owned(graph, &context), None),
+                (None, Some(scratch)) => (
+                    pipeline::run_owned_with_scratch(
+                        graph,
+                        &context,
+                        &crate::decompile::calls::NoCallees,
+                        scratch,
+                    ),
+                    None,
+                ),
+                (None, None) => (pipeline::run_owned(graph, &context), None),
             };
             // The sweep only stores the output: what no stored document
             // reads is not held while the documents are encoded.
@@ -7931,6 +9196,11 @@ impl CapsulePlan {
         let inventory = manifest
             .inventory
             .context("capsule requires a candidate inventory")?;
+        ensure!(
+            inventory.candidate_count <= max_candidates,
+            "capsule sweep has {} candidates, exceeding the maximum of {max_candidates} candidates",
+            inventory.candidate_count
+        );
         inventory.validate(max_candidates)?;
         Ok(Self { inventory })
     }
@@ -7968,7 +9238,7 @@ fn read_plan_record(root: &Path, path: &Path) -> Result<Vec<u8>> {
     read_opened_record(file, MAX_MANIFEST_BYTES)
 }
 
-/// A plan of sweep v132 for an ELF x86-64 input under the key v132 was the
+/// A completed sweep v132 for an ELF x86-64 input under the key v132 was the
 /// default with (the unoptimized-switches key and the v125 discovery
 /// marker), as a store made before v137 holds it.
 #[cfg(test)]
@@ -7978,14 +9248,26 @@ pub(crate) fn prepare_v132_sweep(
     limits: DiscoveryLimits,
 ) -> Result<SweepProgress> {
     let snapshot = open_snapshot(root, binary_id)?;
-    prepare_sweep_profile(
+    let prepared = prepare_sweep_profile(
         root,
         binary_id,
         limits,
         unoptimized_switches_newest_key(profile(ELF_X64_PLT_EXPORTS_SWEEP_PROFILE)),
         Some(&snapshot),
         || ImageSource::resolve_in_store(root, &snapshot).map(SweepPlanImage::Stored),
-    )
+    )?;
+    // Produce a historical fixture using its frozen rules. A normal open
+    // must decline to append to it, even when it still has pending rows.
+    let mut producer = SweepRunner::open(root, binary_id, &prepared.sweep_id)?;
+    assert!(!producer.writable);
+    producer.writable = true;
+    loop {
+        let progress =
+            producer.run(8, || ImageSource::resolve_in_store(root, &snapshot)?.open())?;
+        if progress.pending == 0 {
+            return Ok(progress);
+        }
+    }
 }
 
 /// A plan of sweep v124 for a PE32+ x64 input under the key v124 was the
@@ -8122,7 +9404,10 @@ fn inline_draft_barriers(root: &Path) -> bool {
 
 /// All private files are synced before any one of them can be linked.
 fn sync_staged_batches(batches: &[sweep_results::StagedBatch], inline: bool) -> Result<()> {
-    if inline {
+    // On Windows, spawning one OS thread per `.zbatch` file creates thousands
+    // of Win32 threads while NTFS `FlushFileBuffers` serializes on the volume
+    // journal anyway; sync sequentially on the current thread there.
+    if inline || cfg!(windows) {
         return batches
             .iter()
             .try_for_each(sweep_results::StagedBatch::sync);
@@ -8743,13 +10028,53 @@ mod tests {
                             || detached == super::stack_store_newest_key(key.clone())
                             || detached == super::leavew_newest_key(key.clone())
                             || detached == super::latest_semantic_key(key.clone())
-                            || detached == super::newest_key(key.clone())
                             || detached == super::arm_predicated_selects_semantic_key(key.clone())
                             || detached == super::arm_shared_void_exit_semantic_key(key.clone())
                             || detached == super::arm32_tail_entries_semantic_key(key.clone())
                             || detached == super::same_callee_answers_semantic_key(key.clone())
                             || detached == super::same_callee_answers_newest_key(key.clone())
                             || detached == super::metadata_starts_newest_key(key.clone())
+                            || detached == super::managed_semantic_key(key.clone())
+                            || detached == super::managed_semantic_newest_key(key.clone())
+                            || detached == super::go_input_semantic_key(key.clone())
+                            || detached == super::go_input_newest_key(key.clone())
+                            || detached == super::go_spill_semantic_key(key.clone())
+                            || detached == super::go_spill_newest_key(key.clone())
+                            || detached == super::call_proof_semantic_key(key.clone())
+                            || detached == super::call_proof_newest_key(key.clone())
+                            || detached == super::go_tail_semantic_key(key.clone())
+                            || detached == super::input_proof_key(key.clone())
+                            || detached == super::input_proof_newest_key(key.clone())
+                            || detached == super::go_frame_key(key.clone())
+                            || detached == super::go_frame_newest_key(key.clone())
+                            || detached == super::padded_spill_key(key.clone())
+                            || detached == super::padded_spill_newest_key(key.clone())
+                            || detached == super::aligned_restart_key(key.clone())
+                            || detached == super::aligned_restart_newest_key(key.clone())
+                            || detached == super::flat_trace_key(key.clone())
+                            || detached == super::flat_trace_newest_key(key.clone())
+                            || detached == super::frame_provenance_key(key.clone())
+                            || detached == super::frame_provenance_newest_key(key.clone())
+                            || detached == super::bounds_registers_key(key.clone())
+                            || detached == super::bounds_registers_newest_key(key.clone())
+                            || detached == super::register_returns_key(key.clone())
+                            || detached == super::register_returns_newest_key(key.clone())
+                            || detached == super::panic_bounds_key(key.clone())
+                            || detached == super::panic_bounds_newest_key(key.clone())
+                            || detached == super::managed_key(key.clone())
+                            || detached == super::managed_newest_key(key.clone())
+                            || detached == super::frame_bounds_key(key.clone())
+                            || detached == super::frame_bounds_newest_key(key.clone())
+                            || detached == super::go_tail_newest_key(key.clone())
+                            || detached == super::argument_semantic_key(key.clone())
+                            || detached == super::argument_newest_key(key.clone())
+                            || detached == super::newest_key(key.clone())
+                            || detached == super::loads_read_once_newest_key(key.clone())
+                            || detached == super::strict_tables_semantic_key(key.clone())
+                            || detached == super::strict_tables_newest_key(key.clone())
+                            || detached == super::loads_read_once_semantic_key(key.clone())
+                            || detached == super::static_jump_targets_semantic_key(key.clone())
+                            || detached == super::static_jump_targets_newest_key(key.clone())
                             || detached == super::callee_semantic_key(key.clone())
                             || detached == super::callee_newest_key(key.clone())
                             || detached == super::array_semantic_key(key.clone())
@@ -8760,10 +10085,48 @@ mod tests {
                             || detached == super::names_newest_key(key.clone())
                             || detached == super::return_types_semantic_key(key.clone())
                             || detached == super::return_types_newest_key(key.clone())
+                            || detached == super::field_types_semantic_key(key.clone())
+                            || detached == super::field_types_newest_key(key.clone())
+                            || detached == super::callee_arity_semantic_key(key.clone())
+                            || detached == super::callee_arity_newest_key(key.clone())
+                            || detached == super::sliced_strings_semantic_key(key.clone())
+                            || detached == super::sliced_strings_newest_key(key.clone())
+                            || detached == super::merged_exits_semantic_key(key.clone())
+                            || detached == super::merged_exits_newest_key(key.clone())
+                            || detached == super::var_storage_semantic_key(key.clone())
+                            || detached == super::var_storage_newest_key(key.clone())
+                            || detached == super::extended_abi_arity_semantic_key(key.clone())
+                            || detached == super::extended_abi_arity_newest_key(key.clone())
                             || detached == super::use_types_semantic_key(key.clone())
                             || detached == super::use_types_newest_key(key.clone())
                             || detached == super::mba_add_semantic_key(key.clone())
                             || detached == super::mba_add_newest_key(key.clone())
+                            || detached
+                                == super::aapcs64_float_results_v1_semantic_key(key.clone())
+                            || detached == super::aapcs64_float_results_v1_newest_key(key.clone())
+                            || detached
+                                == super::recorded_answers_on_float_results_semantic_key(
+                                    key.clone()
+                                )
+                            || detached
+                                == super::recorded_answers_on_float_results_newest_key(key.clone())
+                            || detached == super::recorded_answers_semantic_key(key.clone())
+                            || detached == super::recorded_answers_newest_key(key.clone())
+                            || detached == super::shown_arity_semantic_key(key.clone())
+                            || detached == super::shown_arity_newest_key(key.clone())
+                            || detached == super::strict_shown_arity_semantic_key(key.clone())
+                            || detached == super::strict_shown_arity_newest_key(key.clone())
+                            || detached == super::unread_unknown_bits_semantic_key(key.clone())
+                            || detached == super::unread_unknown_bits_newest_key(key.clone())
+                            || detached == super::callee_preserved_regs_semantic_key(key.clone())
+                            || detached == super::callee_preserved_regs_newest_key(key.clone())
+                            || detached
+                                == super::callee_saved_table_bases_semantic_key(key.clone())
+                            || detached == super::callee_saved_table_bases_newest_key(key.clone())
+                            || detached == super::strict_callee_proofs_semantic_key(key.clone())
+                            || detached == super::strict_callee_proofs_newest_key(key.clone())
+                            || detached == super::indirect_tail_targets_semantic_key(key.clone())
+                            || detached == super::indirect_tail_targets_newest_key(key.clone())
                             || detached == super::pair_results_semantic_key(key.clone())
                             || detached == super::pair_results_newest_key(key.clone())
                             || detached == super::valid_c_semantic_key(key.clone())
@@ -9025,6 +10388,15 @@ user-definitions
         let mut wide = Vec::new();
         let mut evidence = Vec::new();
         for key in &keys {
+            let extended = crate::decompile::profile::EXTENDED_OFFSETS;
+            if key.semantic_profile & extended != 0 {
+                let json = serde_json::to_string(key).unwrap();
+                assert_eq!(
+                    key,
+                    &serde_json::from_str::<super::ProfileKey>(&json).unwrap()
+                );
+                assert!(serde_json::from_str::<U64ProfileKey>(&json).is_err());
+            }
             let json = serde_json::to_string(key).unwrap();
             if key.semantic_profile & (1 << 75) != 0 {
                 let base = super::profile(&key.name);
@@ -9034,7 +10406,7 @@ user-definitions
                 if key.semantic_profile & (1 << 76) == 0 {
                     assert_eq!(key, &coverage);
                     assert_eq!(key.semantic_profile, former.semantic_profile | (1 << 75));
-                    assert_eq!(key.semantic_profile >> 64, 1 << 11);
+                    assert_eq!((key.semantic_profile & !extended) >> 64, 1 << 11);
                     // Pin the previous digest independently of the new
                     // cache. A change here would also change old sweep ids.
                     let digest = crate::decompile::callees::source_digest_for_profile(
@@ -9052,7 +10424,10 @@ user-definitions
                     assert!(keys.contains(&coverage));
                     assert_eq!(key, &super::newest_key_for_snapshot(&key.name, true));
                     assert_eq!(key.semantic_profile, coverage.semantic_profile | (1 << 76));
-                    assert_eq!(key.semantic_profile >> 64, (1 << 11) | (1 << 12));
+                    assert_eq!(
+                        (key.semantic_profile & !extended) >> 64,
+                        (1 << 11) | (1 << 12)
+                    );
                     assert_ne!(key.callee_sources, coverage.callee_sources);
                     evidence.push(key.name.as_str());
                 }
@@ -9065,9 +10440,16 @@ user-definitions
                 assert!(serde_json::from_str::<U64ProfileKey>(&json).is_err());
                 let id = super::profile_id_for(limits, key).unwrap();
                 assert_eq!(id, super::profile_id_for(limits, &reloaded).unwrap());
+                let mut former = former;
+                former.semantic_profile &= !extended;
                 assert_ne!(id, u64_profile_id_for(limits, &former));
                 continue;
             }
+            // Recover the low word serialized by pre-extension builds.
+            let mut projected = key.clone();
+            projected.semantic_profile &= !extended;
+            let key = &projected;
+            let json = serde_json::to_string(key).unwrap();
             let narrow = u64::try_from(key.semantic_profile).unwrap();
             top_bit += usize::from(narrow >> 63 == 1);
             assert!(
@@ -9211,6 +10593,29 @@ user-definitions
 
     use super::*;
     use crate::store::snapshot_input;
+
+    /// Walks a key list in order: each key `next` expects is listed after
+    /// the one before it, whatever keys sit between them, so a layer that
+    /// adds its keys shifts none of these checks.
+    struct Listed<'a> {
+        keys: &'a [ProfileKey],
+        at: usize,
+    }
+
+    impl<'a> Listed<'a> {
+        fn new(keys: &'a [ProfileKey]) -> Self {
+            Self { keys, at: 0 }
+        }
+
+        #[track_caller]
+        fn next(&mut self, key: &ProfileKey) {
+            let found = self.keys[self.at..]
+                .iter()
+                .position(|listed| listed == key)
+                .unwrap_or_else(|| panic!("{key:?} is not listed from position {}", self.at));
+            self.at += found + 1;
+        }
+    }
 
     struct Fixture {
         root: PathBuf,
@@ -11038,6 +12443,9 @@ user-definitions
             Some(&snapshot),
             || ImageSource::resolve_in_store(root, &snapshot).map(SweepPlanImage::Stored),
         )?;
+        // The default ELF AArch64 profile now advances the analyzer revision
+        // (v142); prepare v89 by name to test frozen graph sharing against v78.
+        let aes = fixture.prepare_profile(AARCH64_AES_SWEEP_PROFILE);
         let current = fixture.prepare();
         assert_ne!(old.sweep_id, current.sweep_id);
         let candidate = |sweep: &str| -> Result<SweepResult> {
@@ -11050,6 +12458,8 @@ user-definitions
                 .context("missing stored AArch64 entry")
         };
         let old_row = candidate(&old.sweep_id)?;
+        let aes_row = candidate(&aes.sweep_id)?;
+        assert_eq!(old_row.graph_artifact_id, aes_row.graph_artifact_id);
         let new_row = candidate(&current.sweep_id)?;
         assert!(old_row.graph_artifact_id.is_some());
         // v127, the default before v131, keeps the frozen graph. The
@@ -11081,8 +12491,7 @@ user-definitions
 
         for (row, schema, status) in [
             (old_row, 44, LiftStatus::Opaque),
-            // New ELF AArch64 plans default to v127, whose IR schema 60
-            // lifts the AES instructions exactly.
+            (aes_row, 45, LiftStatus::Exact),
             (new_row, 60, LiftStatus::Exact),
         ] {
             let pin = row
@@ -11523,7 +12932,7 @@ user-definitions
         // Under v45 `main` keeps both calls and its RET.
         let image = Image::open(&open_snapshot(&root, &binary_id).unwrap()).unwrap();
         let limits = FUNCTION_LIMITS;
-        let old = analyze_function_with_profile(
+        let old = crate::analysis::analyze_function_with_profile(
             &image,
             0x1000,
             limits,
@@ -11537,9 +12946,14 @@ user-definitions
             crate::analysis::BoundaryConfidence::Unknown
         );
         // Under v46 it ends at the call to the UD2, with the evidence.
-        let new =
-            analyze_function_with_profile(&image, 0x1000, limits, AnalysisProfile::Current, None)
-                .unwrap();
+        let new = crate::analysis::analyze_function_with_profile(
+            &image,
+            0x1000,
+            limits,
+            AnalysisProfile::Current,
+            None,
+        )
+        .unwrap();
         assert_eq!(new.instruction_count, 1);
         assert_eq!(new.noreturn_calls(), [0x1000]);
         drop(image);
@@ -12330,10 +13744,11 @@ user-definitions
         let v180 = ELF_AARCH64_LINUX_SYSCALLS_SWEEP_PROFILE;
         let v133 = ELF_AARCH64_PLT_EXPORTS_SWEEP_PROFILE;
         assert!(v180.ends_with("+image-sweep-v180") && is_sealed_profile(v180));
-        let mut renamed = profile(v133);
+        let extended = ELF_AARCH64_STRICT_CLOSURE_SWEEP_PROFILE;
+        let mut renamed = profile(extended);
         renamed.name = v180.to_owned();
         assert_eq!(profile(v180), renamed);
-        let before = newest_key(profile(v133));
+        let before = newest_key(profile(extended));
         let key = newest_key(profile(v180));
         let semantic = semantic_profile_of(Some(&key));
         assert!(semantic.has_linux_exit());
@@ -12367,6 +13782,7 @@ user-definitions
         let default = fixture.prepare();
         assert_eq!(default.sweep_id, fixture.prepare_newest(v180).sweep_id);
         assert_eq!(default.sweep_id, profile_id_for(limits, &key)?);
+        let before = newest_key(profile(v133));
         let earlier = fixture.prepare_newest(v133);
         assert_eq!(earlier.sweep_id, profile_id_for(limits, &before)?);
         assert_ne!(earlier.sweep_id, default.sweep_id);
@@ -12438,7 +13854,7 @@ user-definitions
         let mut rows = Vec::new();
         for (id, current) in [(&default.sweep_id, true), (&earlier.sweep_id, false)] {
             let runner = SweepRunner::open(&fixture.root, &fixture.binary_id, id)?;
-            assert!(runner.writable);
+            assert_eq!(runner.writable, current);
             assert!(if current {
                 matches!(
                     runner.context.analysis_profile,
@@ -12451,10 +13867,12 @@ user-definitions
                 )
             });
             drop(runner);
-            assert_eq!(
-                run_sweep_slice(&fixture.root, &fixture.binary_id, id, 8)?.pending,
-                0
-            );
+            let attempt = run_sweep_slice(&fixture.root, &fixture.binary_id, id, 8);
+            if current {
+                assert_eq!(attempt?.pending, 0);
+            } else {
+                assert!(attempt.is_err());
+            }
             rows.push(
                 read_sweep_page(&fixture.root, &fixture.binary_id, id, 0, 8)?
                     .entries
@@ -12567,7 +13985,11 @@ user-definitions
             |name| newest_key(profile(name)),
         ] {
             for name in [v138, v139, v144, v185] {
-                let mut renamed = key(v124);
+                let mut renamed = key(if name == v185 {
+                    PE_X64_AVX512_X87_SWEEP_PROFILE
+                } else {
+                    v124
+                });
                 renamed.name = name.to_owned();
                 assert_eq!(key(name), renamed);
             }
@@ -12754,7 +14176,7 @@ user-definitions
     }
 
     #[test]
-    fn v131_is_v127_over_closure_graphs_and_v127_keeps_the_graphs_of_v106() -> Result<()> {
+    fn v153_adds_strict_trap_proofs_to_elf_aarch64_and_keeps_older_plans() -> Result<()> {
         let code: Vec<u8> = [
             0xd538_d081_u32, // mrs x1, tpidr_el1
             0xd503_3bbf,     // dmb ish
@@ -12789,33 +14211,66 @@ user-definitions
         renamed.name = ELF_AARCH64_NORETURN_CLOSURE_SWEEP_PROFILE.to_owned();
         assert_eq!(profile(ELF_AARCH64_NORETURN_CLOSURE_SWEEP_PROFILE), renamed);
         // v127, the default before, keeps its key, its id and its graphs.
-        let default = fixture.prepare_newest(ELF_AARCH64_SYSTEM_FLOAT_VALUES_SWEEP_PROFILE);
+        let default = fixture.prepare();
         assert_eq!(
             default.sweep_id,
             profile_id_for(
                 limits,
-                &newest_key(profile(ELF_AARCH64_SYSTEM_FLOAT_VALUES_SWEEP_PROFILE))
+                &latest_semantic_key(profile(ELF_AARCH64_LINUX_SYSCALLS_SWEEP_PROFILE))
             )?
         );
-        assert_ne!(default.sweep_id, newest.sweep_id);
-        assert!(ELF_AARCH64_SYSTEM_FLOAT_VALUES_SWEEP_PROFILE.ends_with("+image-sweep-v127"));
+        assert!(ELF_AARCH64_STRICT_TRAP_SWEEP_PROFILE.ends_with("+image-sweep-v198"));
+        assert!(ELF_AARCH64_TRAP_NORETURN_SWEEP_PROFILE.ends_with("+image-sweep-v196"));
+        assert!(ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE.ends_with("+image-sweep-v194"));
+        assert!(ELF_AARCH64_BOUNDED_SWEEP_PROFILE.ends_with("+image-sweep-v191"));
+        assert!(ELF_AARCH64_NEON_SWEEP_PROFILE.ends_with("+image-sweep-v189"));
         assert!(ELF_AARCH64_SYSTEM_SWEEP_PROFILE.ends_with("+image-sweep-v106"));
         let runner = SweepRunner::open(&fixture.root, &fixture.binary_id, &default.sweep_id)?;
         assert!(runner.writable);
         assert!(matches!(
             runner.context.analysis_profile,
-            AnalysisProfile::PreXbeKernelImports
+            AnalysisProfile::Current
         ));
-        let v127 = profile(ELF_AARCH64_SYSTEM_FLOAT_VALUES_SWEEP_PROFILE);
-        let semantic = semantic_profiles::profile(v127.semantic_profile).unwrap();
-        assert!(semantic.is_readable());
+        let v140 = profile(ELF_AARCH64_NEON_SWEEP_PROFILE);
         assert_eq!(
-            v127.ir_schema_version,
+            v140.ir_schema_version,
             crate::ir::AARCH64_PE_GAPS_IR_SCHEMA_VERSION
         );
-        // The same graphs as v106; row 83's lift and pseudocode.
-        let v106 = fixture.prepare_profile(ELF_AARCH64_SYSTEM_SWEEP_PROFILE);
-        for id in [&v106.sweep_id, &default.sweep_id] {
+        let v106 = profile(ELF_AARCH64_SYSTEM_SWEEP_PROFILE);
+        let semantic = semantic_profiles::profile(v106.semantic_profile).unwrap();
+        assert!(semantic.is_readable());
+        assert_eq!(
+            v106.ir_schema_version,
+            crate::ir::AARCH64_SYSTEM_IR_SCHEMA_VERSION
+        );
+        // v140 keeps v98's graph artifact ID (`PreAarch64CalleeEffects`), while
+        // v149 (`default`) uses the strictly trap-checked AArch64
+        // callee-effects analyzer and schema 62 lift. A v145 plan opens under
+        // `PreTrapNoReturn` and a v147 plan under `PreStrictTraps`, each with
+        // its own graph artifact ID.
+        let v98 = fixture.prepare_profile(READABLE_SWEEP_PROFILE);
+        let v140_plan = fixture.prepare_profile(ELF_AARCH64_NEON_SWEEP_PROFILE);
+        let v145_plan = fixture.prepare_profile(ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE);
+        let v147_plan = fixture.prepare_profile(ELF_AARCH64_TRAP_NORETURN_SWEEP_PROFILE);
+        assert!(matches!(
+            SweepRunner::open(&fixture.root, &fixture.binary_id, &v145_plan.sweep_id)?
+                .context
+                .analysis_profile,
+            AnalysisProfile::PreTrapNoReturn
+        ));
+        assert!(matches!(
+            SweepRunner::open(&fixture.root, &fixture.binary_id, &v147_plan.sweep_id)?
+                .context
+                .analysis_profile,
+            AnalysisProfile::PreStrictTraps
+        ));
+        for id in [
+            &v98.sweep_id,
+            &v140_plan.sweep_id,
+            &v145_plan.sweep_id,
+            &v147_plan.sweep_id,
+            &default.sweep_id,
+        ] {
             assert_eq!(
                 run_sweep_slice(&fixture.root, &fixture.binary_id, id, 8)?.pending,
                 0
@@ -12829,8 +14284,19 @@ user-definitions
                 .and_then(|row| row.result)
                 .context("missing stored AArch64 entry")
         };
-        let (old, new) = (row(&v106.sweep_id)?, row(&default.sweep_id)?);
-        assert_eq!(old.graph_artifact_id, new.graph_artifact_id);
+        let (old, prev, v145, v147, new) = (
+            row(&v98.sweep_id)?,
+            row(&v140_plan.sweep_id)?,
+            row(&v145_plan.sweep_id)?,
+            row(&v147_plan.sweep_id)?,
+            row(&default.sweep_id)?,
+        );
+        assert_ne!(v147.graph_artifact_id, new.graph_artifact_id);
+        assert_ne!(v147.graph_artifact_id, v145.graph_artifact_id);
+        assert_eq!(old.graph_artifact_id, prev.graph_artifact_id);
+        assert_ne!(old.graph_artifact_id, new.graph_artifact_id);
+        assert_ne!(v145.graph_artifact_id, new.graph_artifact_id);
+        assert_eq!(v145.status, new.status);
         assert_ne!(old.decompilation_artifact_id, new.decompilation_artifact_id);
         // v131: the same function under the closure analyzer's graph id,
         // with the status v127 gives it (nothing here calls anything).
@@ -13091,7 +14557,7 @@ user-definitions
     #[test]
     fn v128_is_the_default_for_pe32_i386_and_v120_and_v70_keep_their_keys() -> Result<()> {
         let root = std::env::temp_dir().join(format!(
-            "zword-sweep-v128-{}-{}",
+            "zword-sweep-v120-{}-{}",
             std::process::id(),
             NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
         ));
@@ -13110,22 +14576,18 @@ user-definitions
         fs::write(&path, &bytes)?;
         let other = snapshot_sweep_profile(&path).0;
         let _ = fs::remove_dir_all(&root);
-        // New PE32 i386 plans select v128 (semantic row 84, PE32 import
-        // thunks named; v120 before): v120's graphs, row 84's dispatcher.
         assert_eq!(picked, PE_I386_IMPORT_THUNKS_SWEEP_PROFILE);
-        assert_eq!(other, SWEEP_PROFILE);
+        // New PE32 i386 plans select v128 (semantic row 84, PE32 import
+        // thunks named), with v120's graphs and IR schema.
         assert!(PE_I386_IMPORT_THUNKS_SWEEP_PROFILE.ends_with("+image-sweep-v128"));
         assert!(is_sealed_profile(PE_I386_IMPORT_THUNKS_SWEEP_PROFILE));
         let v128 = profile(PE_I386_IMPORT_THUNKS_SWEEP_PROFILE);
-        assert_eq!(
-            v128.ir_schema_version,
-            crate::ir::AARCH64_PE_GAPS_IR_SCHEMA_VERSION
-        );
+        assert_eq!(v128.ir_schema_version, 60);
         assert_eq!(
             v128.semantic_profile,
             semantic_profiles::with_readable(semantic_profiles::pe_i386_import_thunks()).id
         );
-        // v120 keeps its key, schema and semantic row.
+        assert_eq!(other, SWEEP_PROFILE);
         assert!(PE_I386_ABI_SWEEP_PROFILE.ends_with("+image-sweep-v120"));
         assert!(is_sealed_profile(PE_I386_ABI_SWEEP_PROFILE));
         let v120 = profile(PE_I386_ABI_SWEEP_PROFILE);
@@ -13137,10 +14599,6 @@ user-definitions
         assert_ne!(
             profile_id_for(DiscoveryLimits::default(), &v120)?,
             profile_id_for(DiscoveryLimits::default(), &profile(SWEEP_PROFILE))?
-        );
-        assert_ne!(
-            profile_id_for(DiscoveryLimits::default(), &v128)?,
-            profile_id_for(DiscoveryLimits::default(), &v120)?
         );
         // v70 is unchanged: IR schema 38 and its semantic row.
         assert_eq!(
@@ -13175,6 +14633,10 @@ user-definitions
         // v185 replaced v144, which replaced v139, as the default.
         assert_eq!(picked, PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE);
         assert_eq!(pe32, SWEEP_PROFILE);
+        assert!(PE_X64_AVX512_X87_SWEEP_PROFILE.ends_with("+image-sweep-v192"));
+        assert!(is_sealed_profile(PE_X64_AVX512_X87_SWEEP_PROFILE));
+        assert!(PE_X64_SIMD_SWEEP_PROFILE.ends_with("+image-sweep-v187"));
+        assert!(is_sealed_profile(PE_X64_SIMD_SWEEP_PROFILE));
         assert!(PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE.ends_with("+image-sweep-v124"));
         assert!(is_sealed_profile(PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE));
         // v124 is v123's key under its own name: the same IR schema, semantic
@@ -13622,40 +15084,52 @@ user-definitions
             );
             assert_ne!(latest.callee_sources, literal.callee_sources);
             assert_ne!(literal.callee_sources, qualified.callee_sources);
-            let mut keys: Vec<ProfileKey> = use_types_and_older_keys(profile(name)).collect();
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             // v98 plans from v125 on carry the discovery marker first, over
             // the named-types key, and the readable-declarations,
             // readable-structure, inferred-types, readable-text and typed
             // keys' v125 plans follow theirs.
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), use_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(1), return_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(2), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), array_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), callee_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), propagated_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), structs_newest_key(profile(name)));
-                assert_eq!(keys.remove(8), casts_newest_key(profile(name)));
-                assert_eq!(keys.remove(9), named_newest_key(profile(name)));
-                assert_eq!(keys.remove(10), declarations_newest_key(profile(name)));
-                assert_eq!(keys.remove(11), structure_newest_key(profile(name)));
-                assert_eq!(keys.remove(12), inferred_newest_key(profile(name)));
-                assert_eq!(keys.remove(13), readable_newest_key(profile(name)));
-                assert_eq!(keys.remove(14), typed_newest_key(profile(name)));
+                let mut marked = Listed::new(&keys);
+                marked.next(&newest_key(profile(name)));
+                marked.next(&recorded_answers_on_float_results_newest_key(profile(name)));
+                marked.next(&aapcs64_float_results_v1_newest_key(profile(name)));
+                marked.next(&mba_add_newest_key(profile(name)));
+                marked.next(&use_types_newest_key(profile(name)));
+                marked.next(&extended_abi_arity_newest_key(profile(name)));
+                marked.next(&var_storage_newest_key(profile(name)));
+                marked.next(&merged_exits_newest_key(profile(name)));
+                marked.next(&sliced_strings_newest_key(profile(name)));
+                marked.next(&callee_arity_newest_key(profile(name)));
+                marked.next(&field_types_newest_key(profile(name)));
+                marked.next(&return_types_newest_key(profile(name)));
+                marked.next(&names_newest_key(profile(name)));
+                marked.next(&cast_types_newest_key(profile(name)));
+                marked.next(&array_newest_key(profile(name)));
+                marked.next(&callee_newest_key(profile(name)));
+                marked.next(&propagated_newest_key(profile(name)));
+                marked.next(&structs_newest_key(profile(name)));
+                marked.next(&casts_newest_key(profile(name)));
+                marked.next(&named_newest_key(profile(name)));
+                marked.next(&declarations_newest_key(profile(name)));
+                marked.next(&structure_newest_key(profile(name)));
+                marked.next(&inferred_newest_key(profile(name)));
+                marked.next(&readable_newest_key(profile(name)));
+                marked.next(&typed_newest_key(profile(name)));
             }
-            assert_eq!(keys[0], use_types_semantic_key(profile(name)));
-            assert_eq!(keys[6], propagated_semantic_key(profile(name)));
-            assert_eq!(keys[7], structs_semantic_key(profile(name)));
-            assert_eq!(keys[8], casts_semantic_key(profile(name)));
-            assert_eq!(keys[9], named_semantic_key(profile(name)));
-            assert_eq!(keys[10], declarations_semantic_key(profile(name)));
-            assert_eq!(keys[11], structure_semantic_key(profile(name)));
-            assert_eq!(keys[12], inferred_semantic_key(profile(name)));
-            assert_eq!(keys[13], readable_semantic_key(profile(name)));
-            assert_eq!(keys[14], latest);
-            assert_eq!(keys[15], literal);
-            assert_eq!(keys[16], qualified);
+            let mut listed = Listed::new(&keys);
+            listed.next(&extended_abi_arity_semantic_key(profile(name)));
+            listed.next(&propagated_semantic_key(profile(name)));
+            listed.next(&structs_semantic_key(profile(name)));
+            listed.next(&casts_semantic_key(profile(name)));
+            listed.next(&named_semantic_key(profile(name)));
+            listed.next(&declarations_semantic_key(profile(name)));
+            listed.next(&structure_semantic_key(profile(name)));
+            listed.next(&inferred_semantic_key(profile(name)));
+            listed.next(&readable_semantic_key(profile(name)));
+            listed.next(&latest);
+            listed.next(&literal);
+            listed.next(&qualified);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &qualified).unwrap()
@@ -13685,29 +15159,41 @@ user-definitions
                 typed.semantic_profile
             );
             assert_eq!(latest.callee_sources, typed.callee_sources);
-            let mut keys: Vec<ProfileKey> = use_types_and_older_keys(profile(name)).collect();
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             // The v125 discovery-marked keys (ELF x86-64 v98 here) come
             // first and after the named-types, readable-declarations,
             // readable-structure, inferred-types and readable-text keys.
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), use_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(1), return_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(2), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), array_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), callee_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), propagated_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), structs_newest_key(profile(name)));
-                assert_eq!(keys.remove(8), casts_newest_key(profile(name)));
-                assert_eq!(keys.remove(9), named_newest_key(profile(name)));
-                assert_eq!(keys.remove(10), declarations_newest_key(profile(name)));
-                assert_eq!(keys.remove(11), structure_newest_key(profile(name)));
-                assert_eq!(keys.remove(12), inferred_newest_key(profile(name)));
-                assert_eq!(keys.remove(13), readable_newest_key(profile(name)));
-                assert_eq!(keys.remove(14), typed_newest_key(profile(name)));
+                let mut marked = Listed::new(&keys);
+                marked.next(&newest_key(profile(name)));
+                marked.next(&recorded_answers_on_float_results_newest_key(profile(name)));
+                marked.next(&aapcs64_float_results_v1_newest_key(profile(name)));
+                marked.next(&mba_add_newest_key(profile(name)));
+                marked.next(&use_types_newest_key(profile(name)));
+                marked.next(&extended_abi_arity_newest_key(profile(name)));
+                marked.next(&var_storage_newest_key(profile(name)));
+                marked.next(&merged_exits_newest_key(profile(name)));
+                marked.next(&sliced_strings_newest_key(profile(name)));
+                marked.next(&callee_arity_newest_key(profile(name)));
+                marked.next(&field_types_newest_key(profile(name)));
+                marked.next(&return_types_newest_key(profile(name)));
+                marked.next(&names_newest_key(profile(name)));
+                marked.next(&cast_types_newest_key(profile(name)));
+                marked.next(&array_newest_key(profile(name)));
+                marked.next(&callee_newest_key(profile(name)));
+                marked.next(&propagated_newest_key(profile(name)));
+                marked.next(&structs_newest_key(profile(name)));
+                marked.next(&casts_newest_key(profile(name)));
+                marked.next(&named_newest_key(profile(name)));
+                marked.next(&declarations_newest_key(profile(name)));
+                marked.next(&structure_newest_key(profile(name)));
+                marked.next(&inferred_newest_key(profile(name)));
+                marked.next(&readable_newest_key(profile(name)));
+                marked.next(&typed_newest_key(profile(name)));
             }
-            assert_eq!(keys[13], latest);
-            assert_eq!(keys[14], typed);
+            let mut listed = Listed::new(&keys);
+            listed.next(&latest);
+            listed.next(&typed);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &typed).unwrap()
@@ -13737,26 +15223,38 @@ user-definitions
                 readable.semantic_profile
             );
             assert_eq!(latest.callee_sources, readable.callee_sources);
-            let mut keys: Vec<ProfileKey> = use_types_and_older_keys(profile(name)).collect();
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), use_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(1), return_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(2), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), array_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), callee_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), propagated_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), structs_newest_key(profile(name)));
-                assert_eq!(keys.remove(8), casts_newest_key(profile(name)));
-                assert_eq!(keys.remove(9), named_newest_key(profile(name)));
-                assert_eq!(keys.remove(10), declarations_newest_key(profile(name)));
-                assert_eq!(keys.remove(11), structure_newest_key(profile(name)));
-                assert_eq!(keys.remove(12), inferred_newest_key(profile(name)));
-                assert_eq!(keys.remove(13), readable_newest_key(profile(name)));
-                assert_eq!(keys.remove(14), typed_newest_key(profile(name)));
+                let mut marked = Listed::new(&keys);
+                marked.next(&newest_key(profile(name)));
+                marked.next(&recorded_answers_on_float_results_newest_key(profile(name)));
+                marked.next(&aapcs64_float_results_v1_newest_key(profile(name)));
+                marked.next(&mba_add_newest_key(profile(name)));
+                marked.next(&use_types_newest_key(profile(name)));
+                marked.next(&extended_abi_arity_newest_key(profile(name)));
+                marked.next(&var_storage_newest_key(profile(name)));
+                marked.next(&merged_exits_newest_key(profile(name)));
+                marked.next(&sliced_strings_newest_key(profile(name)));
+                marked.next(&callee_arity_newest_key(profile(name)));
+                marked.next(&field_types_newest_key(profile(name)));
+                marked.next(&return_types_newest_key(profile(name)));
+                marked.next(&names_newest_key(profile(name)));
+                marked.next(&cast_types_newest_key(profile(name)));
+                marked.next(&array_newest_key(profile(name)));
+                marked.next(&callee_newest_key(profile(name)));
+                marked.next(&propagated_newest_key(profile(name)));
+                marked.next(&structs_newest_key(profile(name)));
+                marked.next(&casts_newest_key(profile(name)));
+                marked.next(&named_newest_key(profile(name)));
+                marked.next(&declarations_newest_key(profile(name)));
+                marked.next(&structure_newest_key(profile(name)));
+                marked.next(&inferred_newest_key(profile(name)));
+                marked.next(&readable_newest_key(profile(name)));
+                marked.next(&typed_newest_key(profile(name)));
             }
-            assert_eq!(keys[12], latest);
-            assert_eq!(keys[13], readable);
+            let mut listed = Listed::new(&keys);
+            listed.next(&latest);
+            listed.next(&readable);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &readable).unwrap()
@@ -13787,26 +15285,38 @@ user-definitions
                 inferred.semantic_profile
             );
             assert_ne!(latest.callee_sources, inferred.callee_sources);
-            let mut keys: Vec<ProfileKey> = use_types_and_older_keys(profile(name)).collect();
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), use_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(1), return_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(2), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), array_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), callee_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), propagated_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), structs_newest_key(profile(name)));
-                assert_eq!(keys.remove(8), casts_newest_key(profile(name)));
-                assert_eq!(keys.remove(9), named_newest_key(profile(name)));
-                assert_eq!(keys.remove(10), declarations_newest_key(profile(name)));
-                assert_eq!(keys.remove(11), structure_newest_key(profile(name)));
-                assert_eq!(keys.remove(12), inferred_newest_key(profile(name)));
-                assert_eq!(keys.remove(13), readable_newest_key(profile(name)));
-                assert_eq!(keys.remove(14), typed_newest_key(profile(name)));
+                let mut marked = Listed::new(&keys);
+                marked.next(&newest_key(profile(name)));
+                marked.next(&recorded_answers_on_float_results_newest_key(profile(name)));
+                marked.next(&aapcs64_float_results_v1_newest_key(profile(name)));
+                marked.next(&mba_add_newest_key(profile(name)));
+                marked.next(&use_types_newest_key(profile(name)));
+                marked.next(&extended_abi_arity_newest_key(profile(name)));
+                marked.next(&var_storage_newest_key(profile(name)));
+                marked.next(&merged_exits_newest_key(profile(name)));
+                marked.next(&sliced_strings_newest_key(profile(name)));
+                marked.next(&callee_arity_newest_key(profile(name)));
+                marked.next(&field_types_newest_key(profile(name)));
+                marked.next(&return_types_newest_key(profile(name)));
+                marked.next(&names_newest_key(profile(name)));
+                marked.next(&cast_types_newest_key(profile(name)));
+                marked.next(&array_newest_key(profile(name)));
+                marked.next(&callee_newest_key(profile(name)));
+                marked.next(&propagated_newest_key(profile(name)));
+                marked.next(&structs_newest_key(profile(name)));
+                marked.next(&casts_newest_key(profile(name)));
+                marked.next(&named_newest_key(profile(name)));
+                marked.next(&declarations_newest_key(profile(name)));
+                marked.next(&structure_newest_key(profile(name)));
+                marked.next(&inferred_newest_key(profile(name)));
+                marked.next(&readable_newest_key(profile(name)));
+                marked.next(&typed_newest_key(profile(name)));
             }
-            assert_eq!(keys[11], latest);
-            assert_eq!(keys[12], inferred);
+            let mut listed = Listed::new(&keys);
+            listed.next(&latest);
+            listed.next(&inferred);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &inferred).unwrap()
@@ -13837,26 +15347,38 @@ user-definitions
                 structure.semantic_profile
             );
             assert_eq!(latest.callee_sources, structure.callee_sources);
-            let mut keys: Vec<ProfileKey> = use_types_and_older_keys(profile(name)).collect();
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), use_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(1), return_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(2), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), array_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), callee_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), propagated_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), structs_newest_key(profile(name)));
-                assert_eq!(keys.remove(8), casts_newest_key(profile(name)));
-                assert_eq!(keys.remove(9), named_newest_key(profile(name)));
-                assert_eq!(keys.remove(10), declarations_newest_key(profile(name)));
-                assert_eq!(keys.remove(11), structure_newest_key(profile(name)));
-                assert_eq!(keys.remove(12), inferred_newest_key(profile(name)));
-                assert_eq!(keys.remove(13), readable_newest_key(profile(name)));
-                assert_eq!(keys.remove(14), typed_newest_key(profile(name)));
+                let mut marked = Listed::new(&keys);
+                marked.next(&newest_key(profile(name)));
+                marked.next(&recorded_answers_on_float_results_newest_key(profile(name)));
+                marked.next(&aapcs64_float_results_v1_newest_key(profile(name)));
+                marked.next(&mba_add_newest_key(profile(name)));
+                marked.next(&use_types_newest_key(profile(name)));
+                marked.next(&extended_abi_arity_newest_key(profile(name)));
+                marked.next(&var_storage_newest_key(profile(name)));
+                marked.next(&merged_exits_newest_key(profile(name)));
+                marked.next(&sliced_strings_newest_key(profile(name)));
+                marked.next(&callee_arity_newest_key(profile(name)));
+                marked.next(&field_types_newest_key(profile(name)));
+                marked.next(&return_types_newest_key(profile(name)));
+                marked.next(&names_newest_key(profile(name)));
+                marked.next(&cast_types_newest_key(profile(name)));
+                marked.next(&array_newest_key(profile(name)));
+                marked.next(&callee_newest_key(profile(name)));
+                marked.next(&propagated_newest_key(profile(name)));
+                marked.next(&structs_newest_key(profile(name)));
+                marked.next(&casts_newest_key(profile(name)));
+                marked.next(&named_newest_key(profile(name)));
+                marked.next(&declarations_newest_key(profile(name)));
+                marked.next(&structure_newest_key(profile(name)));
+                marked.next(&inferred_newest_key(profile(name)));
+                marked.next(&readable_newest_key(profile(name)));
+                marked.next(&typed_newest_key(profile(name)));
             }
-            assert_eq!(keys[10], latest);
-            assert_eq!(keys[11], structure);
+            let mut listed = Listed::new(&keys);
+            listed.next(&latest);
+            listed.next(&structure);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &structure).unwrap()
@@ -13887,26 +15409,38 @@ user-definitions
                 declarations.semantic_profile
             );
             assert_eq!(latest.callee_sources, declarations.callee_sources);
-            let mut keys: Vec<ProfileKey> = use_types_and_older_keys(profile(name)).collect();
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), use_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(1), return_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(2), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), array_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), callee_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), propagated_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), structs_newest_key(profile(name)));
-                assert_eq!(keys.remove(8), casts_newest_key(profile(name)));
-                assert_eq!(keys.remove(9), named_newest_key(profile(name)));
-                assert_eq!(keys.remove(10), declarations_newest_key(profile(name)));
-                assert_eq!(keys.remove(11), structure_newest_key(profile(name)));
-                assert_eq!(keys.remove(12), inferred_newest_key(profile(name)));
-                assert_eq!(keys.remove(13), readable_newest_key(profile(name)));
-                assert_eq!(keys.remove(14), typed_newest_key(profile(name)));
+                let mut marked = Listed::new(&keys);
+                marked.next(&newest_key(profile(name)));
+                marked.next(&recorded_answers_on_float_results_newest_key(profile(name)));
+                marked.next(&aapcs64_float_results_v1_newest_key(profile(name)));
+                marked.next(&mba_add_newest_key(profile(name)));
+                marked.next(&use_types_newest_key(profile(name)));
+                marked.next(&extended_abi_arity_newest_key(profile(name)));
+                marked.next(&var_storage_newest_key(profile(name)));
+                marked.next(&merged_exits_newest_key(profile(name)));
+                marked.next(&sliced_strings_newest_key(profile(name)));
+                marked.next(&callee_arity_newest_key(profile(name)));
+                marked.next(&field_types_newest_key(profile(name)));
+                marked.next(&return_types_newest_key(profile(name)));
+                marked.next(&names_newest_key(profile(name)));
+                marked.next(&cast_types_newest_key(profile(name)));
+                marked.next(&array_newest_key(profile(name)));
+                marked.next(&callee_newest_key(profile(name)));
+                marked.next(&propagated_newest_key(profile(name)));
+                marked.next(&structs_newest_key(profile(name)));
+                marked.next(&casts_newest_key(profile(name)));
+                marked.next(&named_newest_key(profile(name)));
+                marked.next(&declarations_newest_key(profile(name)));
+                marked.next(&structure_newest_key(profile(name)));
+                marked.next(&inferred_newest_key(profile(name)));
+                marked.next(&readable_newest_key(profile(name)));
+                marked.next(&typed_newest_key(profile(name)));
             }
-            assert_eq!(keys[9], latest);
-            assert_eq!(keys[10], declarations);
+            let mut listed = Listed::new(&keys);
+            listed.next(&latest);
+            listed.next(&declarations);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &declarations).unwrap()
@@ -13937,26 +15471,38 @@ user-definitions
                 named.semantic_profile
             );
             assert_eq!(latest.callee_sources, named.callee_sources);
-            let mut keys: Vec<ProfileKey> = use_types_and_older_keys(profile(name)).collect();
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), use_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(1), return_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(2), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), array_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), callee_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), propagated_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), structs_newest_key(profile(name)));
-                assert_eq!(keys.remove(8), casts_newest_key(profile(name)));
-                assert_eq!(keys.remove(9), named_newest_key(profile(name)));
-                assert_eq!(keys.remove(10), declarations_newest_key(profile(name)));
-                assert_eq!(keys.remove(11), structure_newest_key(profile(name)));
-                assert_eq!(keys.remove(12), inferred_newest_key(profile(name)));
-                assert_eq!(keys.remove(13), readable_newest_key(profile(name)));
-                assert_eq!(keys.remove(14), typed_newest_key(profile(name)));
+                let mut marked = Listed::new(&keys);
+                marked.next(&newest_key(profile(name)));
+                marked.next(&recorded_answers_on_float_results_newest_key(profile(name)));
+                marked.next(&aapcs64_float_results_v1_newest_key(profile(name)));
+                marked.next(&mba_add_newest_key(profile(name)));
+                marked.next(&use_types_newest_key(profile(name)));
+                marked.next(&extended_abi_arity_newest_key(profile(name)));
+                marked.next(&var_storage_newest_key(profile(name)));
+                marked.next(&merged_exits_newest_key(profile(name)));
+                marked.next(&sliced_strings_newest_key(profile(name)));
+                marked.next(&callee_arity_newest_key(profile(name)));
+                marked.next(&field_types_newest_key(profile(name)));
+                marked.next(&return_types_newest_key(profile(name)));
+                marked.next(&names_newest_key(profile(name)));
+                marked.next(&cast_types_newest_key(profile(name)));
+                marked.next(&array_newest_key(profile(name)));
+                marked.next(&callee_newest_key(profile(name)));
+                marked.next(&propagated_newest_key(profile(name)));
+                marked.next(&structs_newest_key(profile(name)));
+                marked.next(&casts_newest_key(profile(name)));
+                marked.next(&named_newest_key(profile(name)));
+                marked.next(&declarations_newest_key(profile(name)));
+                marked.next(&structure_newest_key(profile(name)));
+                marked.next(&inferred_newest_key(profile(name)));
+                marked.next(&readable_newest_key(profile(name)));
+                marked.next(&typed_newest_key(profile(name)));
             }
-            assert_eq!(keys[8], latest);
-            assert_eq!(keys[9], named);
+            let mut listed = Listed::new(&keys);
+            listed.next(&latest);
+            listed.next(&named);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &named).unwrap()
@@ -13987,26 +15533,38 @@ user-definitions
                 casts.semantic_profile
             );
             assert_eq!(latest.callee_sources, casts.callee_sources);
-            let mut keys: Vec<ProfileKey> = use_types_and_older_keys(profile(name)).collect();
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), use_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(1), return_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(2), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), array_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), callee_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), propagated_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), structs_newest_key(profile(name)));
-                assert_eq!(keys.remove(8), casts_newest_key(profile(name)));
-                assert_eq!(keys.remove(9), named_newest_key(profile(name)));
-                assert_eq!(keys.remove(10), declarations_newest_key(profile(name)));
-                assert_eq!(keys.remove(11), structure_newest_key(profile(name)));
-                assert_eq!(keys.remove(12), inferred_newest_key(profile(name)));
-                assert_eq!(keys.remove(13), readable_newest_key(profile(name)));
-                assert_eq!(keys.remove(14), typed_newest_key(profile(name)));
+                let mut marked = Listed::new(&keys);
+                marked.next(&newest_key(profile(name)));
+                marked.next(&recorded_answers_on_float_results_newest_key(profile(name)));
+                marked.next(&aapcs64_float_results_v1_newest_key(profile(name)));
+                marked.next(&mba_add_newest_key(profile(name)));
+                marked.next(&use_types_newest_key(profile(name)));
+                marked.next(&extended_abi_arity_newest_key(profile(name)));
+                marked.next(&var_storage_newest_key(profile(name)));
+                marked.next(&merged_exits_newest_key(profile(name)));
+                marked.next(&sliced_strings_newest_key(profile(name)));
+                marked.next(&callee_arity_newest_key(profile(name)));
+                marked.next(&field_types_newest_key(profile(name)));
+                marked.next(&return_types_newest_key(profile(name)));
+                marked.next(&names_newest_key(profile(name)));
+                marked.next(&cast_types_newest_key(profile(name)));
+                marked.next(&array_newest_key(profile(name)));
+                marked.next(&callee_newest_key(profile(name)));
+                marked.next(&propagated_newest_key(profile(name)));
+                marked.next(&structs_newest_key(profile(name)));
+                marked.next(&casts_newest_key(profile(name)));
+                marked.next(&named_newest_key(profile(name)));
+                marked.next(&declarations_newest_key(profile(name)));
+                marked.next(&structure_newest_key(profile(name)));
+                marked.next(&inferred_newest_key(profile(name)));
+                marked.next(&readable_newest_key(profile(name)));
+                marked.next(&typed_newest_key(profile(name)));
             }
-            assert_eq!(keys[7], latest);
-            assert_eq!(keys[8], casts);
+            let mut listed = Listed::new(&keys);
+            listed.next(&latest);
+            listed.next(&casts);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &casts).unwrap()
@@ -14037,26 +15595,38 @@ user-definitions
                 structs.semantic_profile
             );
             assert_eq!(latest.callee_sources, structs.callee_sources);
-            let mut keys: Vec<ProfileKey> = use_types_and_older_keys(profile(name)).collect();
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), use_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(1), return_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(2), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), array_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), callee_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), propagated_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), structs_newest_key(profile(name)));
-                assert_eq!(keys.remove(8), casts_newest_key(profile(name)));
-                assert_eq!(keys.remove(9), named_newest_key(profile(name)));
-                assert_eq!(keys.remove(10), declarations_newest_key(profile(name)));
-                assert_eq!(keys.remove(11), structure_newest_key(profile(name)));
-                assert_eq!(keys.remove(12), inferred_newest_key(profile(name)));
-                assert_eq!(keys.remove(13), readable_newest_key(profile(name)));
-                assert_eq!(keys.remove(14), typed_newest_key(profile(name)));
+                let mut marked = Listed::new(&keys);
+                marked.next(&newest_key(profile(name)));
+                marked.next(&recorded_answers_on_float_results_newest_key(profile(name)));
+                marked.next(&aapcs64_float_results_v1_newest_key(profile(name)));
+                marked.next(&mba_add_newest_key(profile(name)));
+                marked.next(&use_types_newest_key(profile(name)));
+                marked.next(&extended_abi_arity_newest_key(profile(name)));
+                marked.next(&var_storage_newest_key(profile(name)));
+                marked.next(&merged_exits_newest_key(profile(name)));
+                marked.next(&sliced_strings_newest_key(profile(name)));
+                marked.next(&callee_arity_newest_key(profile(name)));
+                marked.next(&field_types_newest_key(profile(name)));
+                marked.next(&return_types_newest_key(profile(name)));
+                marked.next(&names_newest_key(profile(name)));
+                marked.next(&cast_types_newest_key(profile(name)));
+                marked.next(&array_newest_key(profile(name)));
+                marked.next(&callee_newest_key(profile(name)));
+                marked.next(&propagated_newest_key(profile(name)));
+                marked.next(&structs_newest_key(profile(name)));
+                marked.next(&casts_newest_key(profile(name)));
+                marked.next(&named_newest_key(profile(name)));
+                marked.next(&declarations_newest_key(profile(name)));
+                marked.next(&structure_newest_key(profile(name)));
+                marked.next(&inferred_newest_key(profile(name)));
+                marked.next(&readable_newest_key(profile(name)));
+                marked.next(&typed_newest_key(profile(name)));
             }
-            assert_eq!(keys[6], latest);
-            assert_eq!(keys[7], structs);
+            let mut listed = Listed::new(&keys);
+            listed.next(&latest);
+            listed.next(&structs);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &structs).unwrap()
@@ -14089,18 +15659,30 @@ user-definitions
                 propagated.semantic_profile
             );
             assert_ne!(callee.callee_sources, propagated.callee_sources);
-            let mut keys: Vec<ProfileKey> = use_types_and_older_keys(profile(name)).collect();
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), use_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(1), return_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(2), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), array_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), callee_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), propagated_newest_key(profile(name)));
+                let mut marked = Listed::new(&keys);
+                marked.next(&newest_key(profile(name)));
+                marked.next(&recorded_answers_on_float_results_newest_key(profile(name)));
+                marked.next(&aapcs64_float_results_v1_newest_key(profile(name)));
+                marked.next(&mba_add_newest_key(profile(name)));
+                marked.next(&use_types_newest_key(profile(name)));
+                marked.next(&extended_abi_arity_newest_key(profile(name)));
+                marked.next(&var_storage_newest_key(profile(name)));
+                marked.next(&merged_exits_newest_key(profile(name)));
+                marked.next(&sliced_strings_newest_key(profile(name)));
+                marked.next(&callee_arity_newest_key(profile(name)));
+                marked.next(&field_types_newest_key(profile(name)));
+                marked.next(&return_types_newest_key(profile(name)));
+                marked.next(&names_newest_key(profile(name)));
+                marked.next(&cast_types_newest_key(profile(name)));
+                marked.next(&array_newest_key(profile(name)));
+                marked.next(&callee_newest_key(profile(name)));
+                marked.next(&propagated_newest_key(profile(name)));
             }
-            assert_eq!(keys[5], callee);
-            assert_eq!(keys[6], propagated);
+            let mut listed = Listed::new(&keys);
+            listed.next(&callee);
+            listed.next(&propagated);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &callee).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &propagated).unwrap()
@@ -14131,17 +15713,29 @@ user-definitions
                 callee.semantic_profile
             );
             assert_eq!(latest.callee_sources, callee.callee_sources);
-            let mut keys: Vec<ProfileKey> = use_types_and_older_keys(profile(name)).collect();
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), use_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(1), return_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(2), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), array_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), callee_newest_key(profile(name)));
+                let mut marked = Listed::new(&keys);
+                marked.next(&newest_key(profile(name)));
+                marked.next(&recorded_answers_on_float_results_newest_key(profile(name)));
+                marked.next(&aapcs64_float_results_v1_newest_key(profile(name)));
+                marked.next(&mba_add_newest_key(profile(name)));
+                marked.next(&use_types_newest_key(profile(name)));
+                marked.next(&extended_abi_arity_newest_key(profile(name)));
+                marked.next(&var_storage_newest_key(profile(name)));
+                marked.next(&merged_exits_newest_key(profile(name)));
+                marked.next(&sliced_strings_newest_key(profile(name)));
+                marked.next(&callee_arity_newest_key(profile(name)));
+                marked.next(&field_types_newest_key(profile(name)));
+                marked.next(&return_types_newest_key(profile(name)));
+                marked.next(&names_newest_key(profile(name)));
+                marked.next(&cast_types_newest_key(profile(name)));
+                marked.next(&array_newest_key(profile(name)));
+                marked.next(&callee_newest_key(profile(name)));
             }
-            assert_eq!(keys[4], latest);
-            assert_eq!(keys[5], callee);
+            let mut listed = Listed::new(&keys);
+            listed.next(&latest);
+            listed.next(&callee);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &callee).unwrap()
@@ -14171,16 +15765,28 @@ user-definitions
                 array.semantic_profile
             );
             assert_eq!(latest.callee_sources, array.callee_sources);
-            let mut keys: Vec<ProfileKey> = use_types_and_older_keys(profile(name)).collect();
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), use_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(1), return_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(2), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), array_newest_key(profile(name)));
+                let mut marked = Listed::new(&keys);
+                marked.next(&newest_key(profile(name)));
+                marked.next(&recorded_answers_on_float_results_newest_key(profile(name)));
+                marked.next(&aapcs64_float_results_v1_newest_key(profile(name)));
+                marked.next(&mba_add_newest_key(profile(name)));
+                marked.next(&use_types_newest_key(profile(name)));
+                marked.next(&extended_abi_arity_newest_key(profile(name)));
+                marked.next(&var_storage_newest_key(profile(name)));
+                marked.next(&merged_exits_newest_key(profile(name)));
+                marked.next(&sliced_strings_newest_key(profile(name)));
+                marked.next(&callee_arity_newest_key(profile(name)));
+                marked.next(&field_types_newest_key(profile(name)));
+                marked.next(&return_types_newest_key(profile(name)));
+                marked.next(&names_newest_key(profile(name)));
+                marked.next(&cast_types_newest_key(profile(name)));
+                marked.next(&array_newest_key(profile(name)));
             }
-            assert_eq!(keys[3], latest);
-            assert_eq!(keys[4], array);
+            let mut listed = Listed::new(&keys);
+            listed.next(&latest);
+            listed.next(&array);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &array).unwrap()
@@ -14209,15 +15815,27 @@ user-definitions
                 cast_types.semantic_profile
             );
             assert_ne!(latest.callee_sources, cast_types.callee_sources);
-            let mut keys: Vec<ProfileKey> = use_types_and_older_keys(profile(name)).collect();
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), use_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(1), return_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(2), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), cast_types_newest_key(profile(name)));
+                let mut marked = Listed::new(&keys);
+                marked.next(&newest_key(profile(name)));
+                marked.next(&recorded_answers_on_float_results_newest_key(profile(name)));
+                marked.next(&aapcs64_float_results_v1_newest_key(profile(name)));
+                marked.next(&mba_add_newest_key(profile(name)));
+                marked.next(&use_types_newest_key(profile(name)));
+                marked.next(&extended_abi_arity_newest_key(profile(name)));
+                marked.next(&var_storage_newest_key(profile(name)));
+                marked.next(&merged_exits_newest_key(profile(name)));
+                marked.next(&sliced_strings_newest_key(profile(name)));
+                marked.next(&callee_arity_newest_key(profile(name)));
+                marked.next(&field_types_newest_key(profile(name)));
+                marked.next(&return_types_newest_key(profile(name)));
+                marked.next(&names_newest_key(profile(name)));
+                marked.next(&cast_types_newest_key(profile(name)));
             }
-            assert_eq!(keys[2], latest);
-            assert_eq!(keys[3], cast_types);
+            let mut listed = Listed::new(&keys);
+            listed.next(&latest);
+            listed.next(&cast_types);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &cast_types).unwrap()
@@ -14225,9 +15843,9 @@ user-definitions
         }
     }
 
-    /// The return-types layer over names; the names key stays findable,
-    /// with its own sweep id, and the layer asks the callee source a new
-    /// question, so the callee sources take its own digest.
+    /// New plans print the return-types layer over names; the names key
+    /// stays findable, with its own sweep id, and the layer asks the callee
+    /// source a new question, so the callee sources take its own digest.
     #[test]
     fn new_plans_print_return_types_and_the_names_key_stays_findable() {
         for name in [
@@ -14241,20 +15859,31 @@ user-definitions
             assert_eq!(returns.name, names.name);
             let semantic = semantic_profiles::profile(returns.semantic_profile).unwrap();
             assert!(semantic.has_return_types() && semantic.has_names());
-            assert!(!semantic.has_use_types());
             assert_eq!(
                 semantic_profiles::without_return_types(semantic).id,
                 names.semantic_profile
             );
             assert_ne!(returns.callee_sources, names.callee_sources);
-            let mut keys: Vec<ProfileKey> = use_types_and_older_keys(profile(name)).collect();
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), use_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(1), return_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(2), names_newest_key(profile(name)));
+                let mut marked = Listed::new(&keys);
+                marked.next(&newest_key(profile(name)));
+                marked.next(&recorded_answers_on_float_results_newest_key(profile(name)));
+                marked.next(&aapcs64_float_results_v1_newest_key(profile(name)));
+                marked.next(&mba_add_newest_key(profile(name)));
+                marked.next(&use_types_newest_key(profile(name)));
+                marked.next(&extended_abi_arity_newest_key(profile(name)));
+                marked.next(&var_storage_newest_key(profile(name)));
+                marked.next(&merged_exits_newest_key(profile(name)));
+                marked.next(&sliced_strings_newest_key(profile(name)));
+                marked.next(&callee_arity_newest_key(profile(name)));
+                marked.next(&field_types_newest_key(profile(name)));
+                marked.next(&return_types_newest_key(profile(name)));
+                marked.next(&names_newest_key(profile(name)));
             }
-            assert_eq!(keys[1], returns);
-            assert_eq!(keys[2], names);
+            let mut listed = Listed::new(&keys);
+            listed.next(&returns);
+            listed.next(&names);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &returns).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &names).unwrap()
@@ -14262,61 +15891,251 @@ user-definitions
         }
     }
 
-    /// The use-types layer over return types; the
-    /// return-types key stays findable, with its own sweep id. The callee
-    /// sources keep the return-types digest although the layer asks the
-    /// callee source new questions (the Microsoft x64 run-time routines,
-    /// the Mach-O import pointer slots and constant data):
-    /// `use_types_semantic_key` says why no digest suffix marks them.
+    /// New plans print the field-types layer over return types; the
+    /// return-types key stays findable, with its own sweep id, and the layer
+    /// asks the callee source nothing new, so the callee sources keep the
+    /// return-types digest.
     #[test]
-    fn the_use_types_key_prints_use_types_and_the_return_types_key_stays_findable() {
+    fn new_plans_print_field_types_and_the_return_types_key_stays_findable() {
         for name in [
             PE_X64_CATCH_CONTINUATION_SWEEP_PROFILE,
             READABLE_SWEEP_PROFILE,
             MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE,
             MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE,
         ] {
-            let latest = use_types_semantic_key(profile(name));
+            let fields = field_types_semantic_key(profile(name));
             let returns = return_types_semantic_key(profile(name));
-            assert_eq!(latest.name, returns.name);
-            let semantic = semantic_profiles::profile(latest.semantic_profile).unwrap();
-            assert!(semantic.has_use_types() && semantic.has_return_types());
-            assert!(!semantic.has_mba_add());
+            assert_eq!(fields.name, returns.name);
+            let semantic = semantic_profiles::profile(fields.semantic_profile).unwrap();
+            assert!(semantic.has_field_types() && semantic.has_return_types());
             assert_eq!(
-                semantic_profiles::without_use_types(semantic).id,
+                semantic_profiles::without_field_types(semantic).id,
                 returns.semantic_profile
             );
-            assert_eq!(latest.callee_sources, returns.callee_sources);
-            let mut keys: Vec<ProfileKey> = use_types_and_older_keys(profile(name)).collect();
+            assert_eq!(fields.callee_sources, returns.callee_sources);
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), use_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(1), return_types_newest_key(profile(name)));
+                let mut marked = Listed::new(&keys);
+                marked.next(&newest_key(profile(name)));
+                marked.next(&recorded_answers_on_float_results_newest_key(profile(name)));
+                marked.next(&aapcs64_float_results_v1_newest_key(profile(name)));
+                marked.next(&mba_add_newest_key(profile(name)));
+                marked.next(&use_types_newest_key(profile(name)));
+                marked.next(&extended_abi_arity_newest_key(profile(name)));
+                marked.next(&var_storage_newest_key(profile(name)));
+                marked.next(&merged_exits_newest_key(profile(name)));
+                marked.next(&sliced_strings_newest_key(profile(name)));
+                marked.next(&callee_arity_newest_key(profile(name)));
+                marked.next(&field_types_newest_key(profile(name)));
+                marked.next(&return_types_newest_key(profile(name)));
             }
-            assert_eq!(keys[0], latest);
-            assert_eq!(keys[1], returns);
+            let mut listed = Listed::new(&keys);
+            listed.next(&fields);
+            listed.next(&returns);
             assert_ne!(
-                profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
+                profile_id_for(DiscoveryLimits::default(), &fields).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &returns).unwrap()
             );
         }
     }
 
-    /// The mixed Boolean-arithmetic layer over use types; the use-types key
-    /// stays findable, with its own sweep id, and every older key follows
-    /// it in the order it had. The layer asks the callee source nothing, so
-    /// the callee sources keep the use-types digest.
+    /// New plans print the callee-arity layer over field types; the
+    /// field-types key stays findable, with its own sweep id, and the layer
+    /// asks the callee source for exact arity, so the callee sources take its
+    /// own digest.
     #[test]
-    fn the_mba_key_recovers_additions_and_the_use_types_key_stays_findable() {
+    fn new_plans_print_callee_arity_and_the_field_types_key_stays_findable() {
         for name in [
             PE_X64_CATCH_CONTINUATION_SWEEP_PROFILE,
             READABLE_SWEEP_PROFILE,
             MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE,
             MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE,
         ] {
-            let latest = mba_add_semantic_key(profile(name));
-            let uses = use_types_semantic_key(profile(name));
-            assert_eq!(latest.name, uses.name);
+            let arity = callee_arity_semantic_key(profile(name));
+            let fields = field_types_semantic_key(profile(name));
+            assert_eq!(arity.name, fields.name);
+            let semantic = semantic_profiles::profile(arity.semantic_profile).unwrap();
+            assert!(semantic.has_callee_arity() && semantic.has_field_types());
+            assert_eq!(
+                semantic_profiles::without_callee_arity(semantic).id,
+                fields.semantic_profile
+            );
+            assert_ne!(arity.callee_sources, fields.callee_sources);
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            if name == READABLE_SWEEP_PROFILE {
+                let mut marked = Listed::new(&keys);
+                marked.next(&newest_key(profile(name)));
+                marked.next(&recorded_answers_on_float_results_newest_key(profile(name)));
+                marked.next(&aapcs64_float_results_v1_newest_key(profile(name)));
+                marked.next(&mba_add_newest_key(profile(name)));
+                marked.next(&use_types_newest_key(profile(name)));
+                marked.next(&extended_abi_arity_newest_key(profile(name)));
+                marked.next(&var_storage_newest_key(profile(name)));
+                marked.next(&merged_exits_newest_key(profile(name)));
+                marked.next(&sliced_strings_newest_key(profile(name)));
+                marked.next(&callee_arity_newest_key(profile(name)));
+                marked.next(&field_types_newest_key(profile(name)));
+            }
+            let mut listed = Listed::new(&keys);
+            listed.next(&arity);
+            listed.next(&fields);
+            assert_ne!(
+                profile_id_for(DiscoveryLimits::default(), &arity).unwrap(),
+                profile_id_for(DiscoveryLimits::default(), &fields).unwrap()
+            );
+        }
+    }
+
+    /// New plans print the sliced-strings layer over callee arity; the
+    /// callee-arity key stays findable, with its own sweep id, and the layer
+    /// asks the callee source nothing new, so the callee sources keep the
+    /// callee-arity digest.
+    #[test]
+    fn new_plans_print_sliced_strings_and_the_callee_arity_key_stays_findable() {
+        for name in [
+            PE_X64_CATCH_CONTINUATION_SWEEP_PROFILE,
+            READABLE_SWEEP_PROFILE,
+            MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE,
+            MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE,
+        ] {
+            let sliced = sliced_strings_semantic_key(profile(name));
+            let arity = callee_arity_semantic_key(profile(name));
+            assert_eq!(sliced.name, arity.name);
+            let semantic = semantic_profiles::profile(sliced.semantic_profile).unwrap();
+            assert!(semantic.has_sliced_strings() && semantic.has_callee_arity());
+            assert_eq!(
+                semantic_profiles::without_sliced_strings(semantic).id,
+                arity.semantic_profile
+            );
+            assert_eq!(sliced.callee_sources, arity.callee_sources);
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            if name == READABLE_SWEEP_PROFILE {
+                let mut marked = Listed::new(&keys);
+                marked.next(&newest_key(profile(name)));
+                marked.next(&recorded_answers_on_float_results_newest_key(profile(name)));
+                marked.next(&aapcs64_float_results_v1_newest_key(profile(name)));
+                marked.next(&mba_add_newest_key(profile(name)));
+                marked.next(&use_types_newest_key(profile(name)));
+                marked.next(&extended_abi_arity_newest_key(profile(name)));
+                marked.next(&var_storage_newest_key(profile(name)));
+                marked.next(&merged_exits_newest_key(profile(name)));
+                marked.next(&sliced_strings_newest_key(profile(name)));
+                marked.next(&callee_arity_newest_key(profile(name)));
+            }
+            let mut listed = Listed::new(&keys);
+            listed.next(&sliced);
+            listed.next(&arity);
+            assert_ne!(
+                profile_id_for(DiscoveryLimits::default(), &sliced).unwrap(),
+                profile_id_for(DiscoveryLimits::default(), &arity).unwrap()
+            );
+        }
+    }
+
+    /// Plans made under the merged-exits layer over sliced strings keep both
+    /// keys findable, with distinct sweep ids.
+    #[test]
+    fn new_plans_print_merged_exits_and_the_sliced_strings_key_stays_findable() {
+        for name in [
+            PE_X64_CATCH_CONTINUATION_SWEEP_PROFILE,
+            READABLE_SWEEP_PROFILE,
+            MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE,
+            MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE,
+        ] {
+            let merged = merged_exits_semantic_key(profile(name));
+            let sliced = sliced_strings_semantic_key(profile(name));
+            assert_eq!(merged.name, sliced.name);
+            let semantic = semantic_profiles::profile(merged.semantic_profile).unwrap();
+            assert!(semantic.has_merged_exits() && semantic.has_sliced_strings());
+            assert_eq!(
+                semantic_profiles::without_merged_exits(semantic).id,
+                sliced.semantic_profile
+            );
+            assert_eq!(merged.callee_sources, sliced.callee_sources);
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            if name == READABLE_SWEEP_PROFILE {
+                let mut marked = Listed::new(&keys);
+                marked.next(&newest_key(profile(name)));
+                marked.next(&recorded_answers_on_float_results_newest_key(profile(name)));
+                marked.next(&aapcs64_float_results_v1_newest_key(profile(name)));
+                marked.next(&mba_add_newest_key(profile(name)));
+                marked.next(&use_types_newest_key(profile(name)));
+                marked.next(&extended_abi_arity_newest_key(profile(name)));
+                marked.next(&var_storage_newest_key(profile(name)));
+                marked.next(&merged_exits_newest_key(profile(name)));
+                marked.next(&sliced_strings_newest_key(profile(name)));
+            }
+            let mut listed = Listed::new(&keys);
+            listed.next(&extended_abi_arity_semantic_key(profile(name)));
+            listed.next(&merged);
+            listed.next(&sliced);
+            assert_ne!(
+                profile_id_for(DiscoveryLimits::default(), &merged).unwrap(),
+                profile_id_for(DiscoveryLimits::default(), &sliced).unwrap()
+            );
+        }
+    }
+
+    /// New plans print the variable-storage layer over merged exits; the
+    /// merged-exits key stays findable, with its own sweep id, and the layer
+    /// asks the callee source nothing new.
+    #[test]
+    fn new_plans_print_var_storage_and_the_merged_exits_key_stays_findable() {
+        for name in [
+            PE_X64_CATCH_CONTINUATION_SWEEP_PROFILE,
+            READABLE_SWEEP_PROFILE,
+            MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE,
+            MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE,
+        ] {
+            let latest = extended_abi_arity_semantic_key(profile(name));
+            let storage = var_storage_semantic_key(profile(name));
+            let merged = merged_exits_semantic_key(profile(name));
+            assert_eq!(latest.name, storage.name);
+            assert_eq!(storage.name, merged.name);
             let semantic = semantic_profiles::profile(latest.semantic_profile).unwrap();
+            assert!(
+                semantic.has_extended_abi_arity()
+                    && semantic.has_var_storage()
+                    && semantic.has_merged_exits()
+            );
+            assert_eq!(
+                semantic_profiles::without_extended_abi_arity(semantic).id,
+                storage.semantic_profile
+            );
+            assert_eq!(latest.callee_sources, storage.callee_sources);
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            if name == READABLE_SWEEP_PROFILE {
+                let mut marked = Listed::new(&keys);
+                marked.next(&newest_key(profile(name)));
+                marked.next(&recorded_answers_on_float_results_newest_key(profile(name)));
+                marked.next(&aapcs64_float_results_v1_newest_key(profile(name)));
+                marked.next(&mba_add_newest_key(profile(name)));
+                marked.next(&use_types_newest_key(profile(name)));
+                marked.next(&extended_abi_arity_newest_key(profile(name)));
+                marked.next(&var_storage_newest_key(profile(name)));
+                marked.next(&merged_exits_newest_key(profile(name)));
+            }
+            let mut listed = Listed::new(&keys);
+            listed.next(&latest);
+            listed.next(&storage);
+            listed.next(&merged);
+            assert_ne!(
+                profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
+                profile_id_for(DiscoveryLimits::default(), &storage).unwrap()
+            );
+        }
+    }
+
+    /// Plans of the mixed Boolean-arithmetic layer over the use-types layer
+    /// over extended ABI arity stay findable, each with its own sweep id, and
+    /// only the use-types layer takes a callee digest of its own.
+    #[test]
+    fn mba_add_plans_over_use_types_and_earlier_keys_stay_findable() {
+        for name in [READABLE_SWEEP_PROFILE, ELF_X64_AVX512_X87_SWEEP_PROFILE] {
+            let mba_add = mba_add_semantic_key(profile(name));
+            let use_types = use_types_semantic_key(profile(name));
+            let extended = extended_abi_arity_semantic_key(profile(name));
+            let semantic = semantic_profiles::profile(mba_add.semantic_profile).unwrap();
             assert!(semantic.has_mba_add() && semantic.has_use_types());
             assert!(!semantic.has_pair_results());
             assert!(!semantic.has_valid_c());
@@ -14324,33 +16143,414 @@ user-definitions
             assert!(!semantic.has_unoptimized_switches());
             assert_eq!(
                 semantic_profiles::without_mba_add(semantic).id,
-                uses.semantic_profile
+                use_types.semantic_profile
             );
-            assert_eq!(latest.semantic_profile, uses.semantic_profile | (1 << 38));
-            assert_eq!(latest.callee_sources, uses.callee_sources);
-            // Only the semantic profile differs.
-            let mut below = latest.clone();
-            below.semantic_profile = uses.semantic_profile;
-            assert_eq!(below, uses);
-            let mut keys: Vec<ProfileKey> = mba_add_and_older_keys(profile(name)).collect();
-            if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), mba_add_newest_key(profile(name)));
-                assert_ne!(mba_add_newest_key(profile(name)), latest);
-            } else {
-                assert_eq!(mba_add_newest_key(profile(name)), latest);
+            let middle = semantic_profiles::profile(use_types.semantic_profile).unwrap();
+            assert_eq!(
+                semantic_profiles::without_use_types(middle).id,
+                extended.semantic_profile
+            );
+            assert_eq!(mba_add.callee_sources, use_types.callee_sources);
+            assert_ne!(use_types.callee_sources, extended.callee_sources);
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name))
+                .filter(|key| key.discovery.is_none())
+                .collect();
+            assert!(
+                keys.windows(3)
+                    .any(|w| w[0] == mba_add && w[1] == use_types && w[2] == extended)
+            );
+            let ids: Vec<_> = [&mba_add, &use_types, &extended]
+                .into_iter()
+                .map(|key| profile_id_for(DiscoveryLimits::default(), key).unwrap())
+                .collect();
+            assert!(ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2]);
+        }
+    }
+
+    /// The recorded-answers layer (bit 84) over the AAPCS64 floating-point
+    /// results layer, whatever the architecture, under the shown-arity layer
+    /// today. The plans (bit 83 with the recorded-answers
+    /// digest), (bit 83 with the use-types digest) and of
+    /// the mixed Boolean-arithmetic layer stay findable, each with its own
+    /// sweep id; a recorded-answers plan resumes under the recorded-answers twin, a use-types
+    /// plan under its own profile.
+    #[test]
+    fn new_plans_print_recorded_answers_and_both_float_keys_stay_findable() {
+        for name in [
+            READABLE_SWEEP_PROFILE,
+            ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE,
+            MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE,
+            PE_AARCH64_SWEEP_PROFILE,
+        ] {
+            let static_targets = static_jump_targets_semantic_key(profile(name));
+            let tail_targets = indirect_tail_targets_semantic_key(profile(name));
+            let strict_proofs = strict_callee_proofs_semantic_key(profile(name));
+            let table_bases = callee_saved_table_bases_semantic_key(profile(name));
+            let preserved = callee_preserved_regs_semantic_key(profile(name));
+            let unread = unread_unknown_bits_semantic_key(profile(name));
+            let strict = strict_shown_arity_semantic_key(profile(name));
+            let shown = shown_arity_semantic_key(profile(name));
+            let latest = recorded_answers_semantic_key(profile(name));
+            let recorded_v1 = recorded_answers_on_float_results_semantic_key(profile(name));
+            let float_results = aapcs64_float_results_v1_semantic_key(profile(name));
+            let mba_add = mba_add_semantic_key(profile(name));
+            let semantic = semantic_profiles::profile(latest.semantic_profile).unwrap();
+            assert!(semantic.has_recorded_answers() && semantic.has_aapcs64_float_results());
+            assert_eq!(
+                semantic_profiles::without_recorded_answers(semantic).id,
+                float_results.semantic_profile
+            );
+            let below = semantic_profiles::profile(float_results.semantic_profile).unwrap();
+            assert_eq!(
+                semantic_profiles::without_aapcs64_float_results(below).id,
+                mba_add.semantic_profile
+            );
+            // The recorded-answers key is the use-types profile with the digest the new key has.
+            assert_eq!(recorded_v1.semantic_profile, float_results.semantic_profile);
+            assert_eq!(recorded_v1.callee_sources, latest.callee_sources);
+            assert_ne!(recorded_v1.callee_sources, float_results.callee_sources);
+            assert_eq!(float_results.callee_sources, mba_add.callee_sources);
+            assert_eq!(rendering_profile_of(Some(&latest)), semantic);
+            assert_eq!(rendering_profile_of(Some(&recorded_v1)), semantic);
+            assert_eq!(rendering_profile_of(Some(&float_results)), below);
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name))
+                .filter(|key| key.discovery.is_none())
+                .collect();
+            let history = [
+                &static_targets,
+                &tail_targets,
+                &strict_proofs,
+                &table_bases,
+                &preserved,
+                &unread,
+                &strict,
+                &shown,
+                &latest,
+                &recorded_v1,
+                &float_results,
+                &mba_add,
+            ];
+            assert!(keys.windows(history.len()).any(|w| w.iter().eq(history)));
+            let ids: std::collections::BTreeSet<_> = history
+                .into_iter()
+                .map(|key| profile_id_for(DiscoveryLimits::default(), key).unwrap())
+                .collect();
+            assert_eq!(ids.len(), 12);
+        }
+    }
+
+    /// New plans print the shown-arity layer (bit 85) over the recorded
+    /// answers, with a callee digest of their own; the recorded-answers
+    /// plans stay findable and render under their own
+    /// profile.
+    #[test]
+    fn new_plans_print_the_shown_arity_and_the_recorded_answer_keys_stay_findable() {
+        for name in [
+            READABLE_SWEEP_PROFILE,
+            ELF_AARCH64_CALLEE_EFFECTS_V2_SWEEP_PROFILE,
+            PE_AARCH64_SWEEP_PROFILE,
+        ] {
+            let latest = shown_arity_semantic_key(profile(name));
+            let recorded = recorded_answers_semantic_key(profile(name));
+            let semantic = semantic_profiles::profile(latest.semantic_profile).unwrap();
+            let below = semantic_profiles::profile(recorded.semantic_profile).unwrap();
+            assert!(semantic.has_shown_arity() && semantic.has_recorded_answers());
+            assert!(!semantic.has_strict_shown_arity());
+            assert!(!below.has_shown_arity() && below.has_recorded_answers());
+            assert_eq!(semantic_profiles::without_shown_arity(semantic), below);
+            assert_ne!(latest.callee_sources, recorded.callee_sources);
+            assert_eq!(rendering_profile_of(Some(&latest)), semantic);
+            assert_eq!(rendering_profile_of(Some(&recorded)), below);
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let mut listed = Listed::new(&keys);
+            // A plan with the discovery marker comes first where the
+            // profile takes it.
+            let marked = recorded_answers_newest_key(profile(name));
+            listed.next(&latest);
+            if marked != recorded {
+                listed.next(&marked);
             }
-            assert_eq!(keys.remove(0), latest);
-            // Every earlier key, as it was listed before the layer.
-            let older: Vec<ProfileKey> = use_types_and_older_keys(profile(name)).collect();
-            assert_eq!(keys, older);
-            if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), use_types_newest_key(profile(name)));
-            }
-            assert_eq!(keys[0], uses);
-            assert!(!keys.contains(&latest));
+            listed.next(&recorded);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
-                profile_id_for(DiscoveryLimits::default(), &uses).unwrap()
+                profile_id_for(DiscoveryLimits::default(), &recorded).unwrap()
+            );
+        }
+    }
+
+    /// New plans resolve static jump targets (bit 92) over the indirect tail
+    /// targets, with a callee digest of their own; the plans
+    /// stay findable and render under their own profile.
+    #[test]
+    fn new_plans_resolve_static_jump_targets_and_the_32_keys_stay_findable() {
+        for name in [
+            READABLE_SWEEP_PROFILE,
+            ELF_X64_ROW_BOUNDS_SWEEP_PROFILE,
+            ELF_AARCH64_STRICT_TRAP_SWEEP_PROFILE,
+            PE_AARCH64_SWEEP_PROFILE,
+        ] {
+            let latest = static_jump_targets_semantic_key(profile(name));
+            let tail = indirect_tail_targets_semantic_key(profile(name));
+            let semantic = semantic_profiles::profile(latest.semantic_profile).unwrap();
+            let below = semantic_profiles::profile(tail.semantic_profile).unwrap();
+            assert!(semantic.has_static_jump_targets() && semantic.has_indirect_tail_targets());
+            assert!(!below.has_static_jump_targets() && below.has_indirect_tail_targets());
+            assert_eq!(
+                semantic_profiles::without_static_jump_targets(semantic),
+                below
+            );
+            assert_ne!(latest.callee_sources, tail.callee_sources);
+            assert_eq!(rendering_profile_of(Some(&latest)), semantic);
+            assert_eq!(rendering_profile_of(Some(&tail)), below);
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let mut listed = Listed::new(&keys);
+            let marked = indirect_tail_targets_newest_key(profile(name));
+            listed.next(&latest);
+            if marked != tail {
+                listed.next(&marked);
+            }
+            listed.next(&tail);
+            assert_ne!(
+                profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
+                profile_id_for(DiscoveryLimits::default(), &tail).unwrap()
+            );
+        }
+    }
+
+    /// The indirect tail targets (bit 91) over the strict callee proofs,
+    /// with a callee digest of their own; the plans stay
+    /// findable and render under their own profile.
+    #[test]
+    fn new_plans_read_indirect_tail_targets_and_the_31_keys_stay_findable() {
+        for name in [
+            READABLE_SWEEP_PROFILE,
+            ELF_X64_ROW_BOUNDS_SWEEP_PROFILE,
+            ELF_AARCH64_STRICT_TRAP_SWEEP_PROFILE,
+            PE_AARCH64_SWEEP_PROFILE,
+        ] {
+            let latest = indirect_tail_targets_semantic_key(profile(name));
+            let strict = strict_callee_proofs_semantic_key(profile(name));
+            let semantic = semantic_profiles::profile(latest.semantic_profile).unwrap();
+            let below = semantic_profiles::profile(strict.semantic_profile).unwrap();
+            assert!(semantic.has_indirect_tail_targets() && semantic.has_strict_callee_proofs());
+            assert!(!below.has_indirect_tail_targets() && below.has_strict_callee_proofs());
+            assert_eq!(
+                semantic_profiles::without_indirect_tail_targets(semantic),
+                below
+            );
+            assert_ne!(latest.callee_sources, strict.callee_sources);
+            assert_eq!(rendering_profile_of(Some(&latest)), semantic);
+            assert_eq!(rendering_profile_of(Some(&strict)), below);
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let mut listed = Listed::new(&keys);
+            let marked = strict_callee_proofs_newest_key(profile(name));
+            listed.next(&latest);
+            if marked != strict {
+                listed.next(&marked);
+            }
+            listed.next(&strict);
+            assert_ne!(
+                profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
+                profile_id_for(DiscoveryLimits::default(), &strict).unwrap()
+            );
+        }
+    }
+
+    /// The strict callee proofs (bit 90) over the callee-saved table-bases
+    /// layer, with a callee digest of their own; the table-bases plans of
+    /// the preceding layer stay findable and render under their own profile.
+    #[test]
+    fn new_plans_prove_callees_strictly_and_the_30_keys_stay_findable() {
+        for name in [
+            READABLE_SWEEP_PROFILE,
+            ELF_X64_STRICT_TRAP_SWEEP_PROFILE,
+            ELF_AARCH64_STRICT_TRAP_SWEEP_PROFILE,
+            PE_AARCH64_SWEEP_PROFILE,
+        ] {
+            let latest = strict_callee_proofs_semantic_key(profile(name));
+            let bases = callee_saved_table_bases_semantic_key(profile(name));
+            let semantic = semantic_profiles::profile(latest.semantic_profile).unwrap();
+            let below = semantic_profiles::profile(bases.semantic_profile).unwrap();
+            assert!(semantic.has_strict_callee_proofs() && semantic.has_callee_saved_table_bases());
+            assert!(!below.has_strict_callee_proofs() && below.has_callee_saved_table_bases());
+            assert_eq!(
+                semantic_profiles::without_strict_callee_proofs(semantic),
+                below
+            );
+            assert_ne!(latest.callee_sources, bases.callee_sources);
+            assert_eq!(rendering_profile_of(Some(&latest)), semantic);
+            assert_eq!(rendering_profile_of(Some(&bases)), below);
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let mut listed = Listed::new(&keys);
+            let marked = callee_saved_table_bases_newest_key(profile(name));
+            listed.next(&latest);
+            if marked != bases {
+                listed.next(&marked);
+            }
+            listed.next(&bases);
+            assert_ne!(
+                profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
+                profile_id_for(DiscoveryLimits::default(), &bases).unwrap()
+            );
+        }
+    }
+
+    /// The callee-saved table-bases layer (bit 89) over the
+    /// callee-preserved-registers layer, with a callee digest of its own;
+    /// the callee-preserved-registers plans stay findable and
+    /// render under their own profile.
+    #[test]
+    fn new_plans_prove_callee_saved_table_bases_and_the_29_keys_stay_findable() {
+        for name in [
+            READABLE_SWEEP_PROFILE,
+            ELF_X64_STRICT_TRAP_SWEEP_PROFILE,
+            ELF_AARCH64_STRICT_TRAP_SWEEP_PROFILE,
+            PE_AARCH64_SWEEP_PROFILE,
+        ] {
+            let latest = callee_saved_table_bases_semantic_key(profile(name));
+            let preserved = callee_preserved_regs_semantic_key(profile(name));
+            let semantic = semantic_profiles::profile(latest.semantic_profile).unwrap();
+            let below = semantic_profiles::profile(preserved.semantic_profile).unwrap();
+            assert!(
+                semantic.has_callee_saved_table_bases() && semantic.has_callee_preserved_regs()
+            );
+            assert!(!below.has_callee_saved_table_bases() && below.has_callee_preserved_regs());
+            assert_eq!(
+                semantic_profiles::without_callee_saved_table_bases(semantic),
+                below
+            );
+            assert_ne!(latest.callee_sources, preserved.callee_sources);
+            assert_eq!(rendering_profile_of(Some(&latest)), semantic);
+            assert_eq!(rendering_profile_of(Some(&preserved)), below);
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let mut listed = Listed::new(&keys);
+            let marked = callee_preserved_regs_newest_key(profile(name));
+            listed.next(&latest);
+            if marked != preserved {
+                listed.next(&marked);
+            }
+            listed.next(&preserved);
+            assert_ne!(
+                profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
+                profile_id_for(DiscoveryLimits::default(), &preserved).unwrap()
+            );
+        }
+    }
+
+    /// The callee-preserved-registers layer (bit 88) over the
+    /// unread-unknown-bits layer, with a callee digest of its own; the
+    /// unread-unknown-bits plans stay findable and render
+    /// under their own profile.
+    #[test]
+    fn new_plans_prove_callee_preserved_regs_and_the_28_keys_stay_findable() {
+        for name in [
+            READABLE_SWEEP_PROFILE,
+            ELF_X64_STRICT_TRAP_SWEEP_PROFILE,
+            ELF_AARCH64_STRICT_TRAP_SWEEP_PROFILE,
+            PE_AARCH64_SWEEP_PROFILE,
+        ] {
+            let latest = callee_preserved_regs_semantic_key(profile(name));
+            let unread = unread_unknown_bits_semantic_key(profile(name));
+            let semantic = semantic_profiles::profile(latest.semantic_profile).unwrap();
+            let below = semantic_profiles::profile(unread.semantic_profile).unwrap();
+            assert!(semantic.has_callee_preserved_regs() && semantic.has_unread_unknown_bits());
+            assert!(!below.has_callee_preserved_regs() && below.has_unread_unknown_bits());
+            assert_eq!(
+                semantic_profiles::without_callee_preserved_regs(semantic),
+                below
+            );
+            assert_ne!(latest.callee_sources, unread.callee_sources);
+            assert_eq!(rendering_profile_of(Some(&latest)), semantic);
+            assert_eq!(rendering_profile_of(Some(&unread)), below);
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let mut listed = Listed::new(&keys);
+            let marked = unread_unknown_bits_newest_key(profile(name));
+            listed.next(&latest);
+            if marked != unread {
+                listed.next(&marked);
+            }
+            listed.next(&unread);
+            assert_ne!(
+                profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
+                profile_id_for(DiscoveryLimits::default(), &unread).unwrap()
+            );
+        }
+    }
+
+    /// The unread-unknown-bits layer (bit 87) over the strict shown arity,
+    /// with a callee digest of its own; the strict shown-arity plans of
+    /// the preceding layer stay findable and render under their own profile.
+    #[test]
+    fn new_plans_leave_unread_unknown_bits_out_and_the_strict_arity_keys_stay_findable() {
+        for name in [
+            READABLE_SWEEP_PROFILE,
+            ELF_X64_STRICT_TRAP_SWEEP_PROFILE,
+            ELF_AARCH64_STRICT_TRAP_SWEEP_PROFILE,
+            PE_AARCH64_SWEEP_PROFILE,
+        ] {
+            let latest = unread_unknown_bits_semantic_key(profile(name));
+            let strict = strict_shown_arity_semantic_key(profile(name));
+            let semantic = semantic_profiles::profile(latest.semantic_profile).unwrap();
+            let below = semantic_profiles::profile(strict.semantic_profile).unwrap();
+            assert!(semantic.has_unread_unknown_bits() && semantic.has_strict_shown_arity());
+            assert!(!below.has_unread_unknown_bits() && below.has_strict_shown_arity());
+            assert_eq!(
+                semantic_profiles::without_unread_unknown_bits(semantic),
+                below
+            );
+            assert_ne!(latest.callee_sources, strict.callee_sources);
+            assert_eq!(rendering_profile_of(Some(&latest)), semantic);
+            assert_eq!(rendering_profile_of(Some(&strict)), below);
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let mut listed = Listed::new(&keys);
+            let marked = strict_shown_arity_newest_key(profile(name));
+            listed.next(&latest);
+            if marked != strict {
+                listed.next(&marked);
+            }
+            listed.next(&strict);
+            assert_ne!(
+                profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
+                profile_id_for(DiscoveryLimits::default(), &strict).unwrap()
+            );
+        }
+    }
+
+    /// The strict shown-arity layer (bit 86) over the shown arity, with a
+    /// callee digest of its own; the shown-arity plans stay
+    /// findable and render under their own profile.
+    #[test]
+    fn the_strict_shown_arity_plans_and_the_26_keys_stay_findable() {
+        for name in [
+            READABLE_SWEEP_PROFILE,
+            ELF_X64_STRICT_TRAP_SWEEP_PROFILE,
+            ELF_AARCH64_STRICT_TRAP_SWEEP_PROFILE,
+            PE_AARCH64_SWEEP_PROFILE,
+        ] {
+            let latest = strict_shown_arity_semantic_key(profile(name));
+            let shown = shown_arity_semantic_key(profile(name));
+            let semantic = semantic_profiles::profile(latest.semantic_profile).unwrap();
+            let below = semantic_profiles::profile(shown.semantic_profile).unwrap();
+            assert!(semantic.has_strict_shown_arity() && semantic.has_shown_arity());
+            assert!(!below.has_strict_shown_arity() && below.has_shown_arity());
+            assert_eq!(
+                semantic_profiles::without_strict_shown_arity(semantic),
+                below
+            );
+            assert_ne!(latest.callee_sources, shown.callee_sources);
+            assert_eq!(rendering_profile_of(Some(&latest)), semantic);
+            assert_eq!(rendering_profile_of(Some(&shown)), below);
+            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let mut listed = Listed::new(&keys);
+            let marked = shown_arity_newest_key(profile(name));
+            listed.next(&latest);
+            if marked != shown {
+                listed.next(&marked);
+            }
+            listed.next(&shown);
+            assert_ne!(
+                profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
+                profile_id_for(DiscoveryLimits::default(), &shown).unwrap()
             );
         }
     }
@@ -14361,7 +16561,7 @@ user-definitions
     /// callee source a new question, so the callee sources take its own
     /// digest.
     #[test]
-    fn the_pair_results_key_shows_pairs_and_the_mba_key_stays_findable() {
+    fn the_pair_results_key_shows_pairs_and_the_static_targets_key_stays_findable() {
         for name in [
             PE_X64_CATCH_CONTINUATION_SWEEP_PROFILE,
             READABLE_SWEEP_PROFILE,
@@ -14369,7 +16569,7 @@ user-definitions
             MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE,
         ] {
             let latest = pair_results_semantic_key(profile(name));
-            let mba = mba_add_semantic_key(profile(name));
+            let mba = static_jump_targets_semantic_key(profile(name));
             assert_eq!(latest.name, mba.name);
             let semantic = semantic_profiles::profile(latest.semantic_profile).unwrap();
             assert!(semantic.has_pair_results() && semantic.has_mba_add());
@@ -14400,10 +16600,14 @@ user-definitions
             }
             assert_eq!(keys.remove(0), latest);
             // Every earlier key, as it was listed before the layer.
-            let older: Vec<ProfileKey> = mba_add_and_older_keys(profile(name)).collect();
+            let older: Vec<ProfileKey> =
+                static_jump_targets_and_older_keys(profile(name)).collect();
             assert_eq!(keys, older);
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), mba_add_newest_key(profile(name)));
+                assert_eq!(
+                    keys.remove(0),
+                    static_jump_targets_newest_key(profile(name))
+                );
             }
             assert_eq!(keys[0], mba);
             assert!(!keys.contains(&latest));
@@ -14798,7 +17002,7 @@ user-definitions
             MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE,
         ] {
             let latest = explicit_operands_semantic_key(profile(name));
-            let read_once = loads_read_once_semantic_key(profile(name));
+            let read_once = managed_semantic_key(profile(name));
             assert_eq!(latest.name, read_once.name);
             let semantic = semantic_profiles::profile(latest.semantic_profile).unwrap();
             assert!(semantic.has_explicit_operands() && semantic.has_loads_read_once());
@@ -14831,16 +17035,16 @@ user-definitions
             }
             assert_eq!(keys.remove(0), latest);
             // Every earlier key, as it was listed before the layer: first
-            // the key 0.2.1 made new plans with.
-            let older: Vec<ProfileKey> = loads_read_once_and_older_keys(profile(name)).collect();
+            // the last managed ABI key.
+            let older: Vec<ProfileKey> = proof_and_older_keys(profile(name)).collect();
             assert_eq!(keys, older);
-            let made_by_0_2_1 = loads_read_once_newest_key(profile(name));
+            let previous = managed_semantic_newest_key(profile(name));
             let mut previous_newest = explicit_operands_newest_key(profile(name));
             previous_newest.semantic_profile = read_once.semantic_profile;
             previous_newest.callee_sources = read_once.callee_sources.clone();
-            assert_eq!(made_by_0_2_1, previous_newest);
-            if made_by_0_2_1 != read_once {
-                assert_eq!(keys.remove(0), made_by_0_2_1);
+            assert_eq!(previous, previous_newest);
+            if previous != read_once {
+                assert_eq!(keys.remove(0), previous);
             }
             assert_eq!(keys[0], read_once);
             assert!(!keys.contains(&latest));
@@ -15797,7 +18001,16 @@ user-definitions
                 profile_id_for(limits, &operands)?
             );
             let all = &all[2..];
-            // A v125 plan made before the explicit-operands layer (0.2.1):
+            let proof_count = proof_and_older_keys(profile(name)).count()
+                - loads_read_once_and_older_keys(profile(name)).count();
+            assert!(
+                all[2..2 + proof_count]
+                    .iter()
+                    .cloned()
+                    .eq(proof_and_older_keys(profile(name)).take(proof_count))
+            );
+            let all = &all[proof_count..];
+            // A v125 plan made before the proof layers (0.2.1):
             // the loads-read-once key with the marker.
             let read_once = loads_read_once_newest_key(profile(name));
             assert_eq!(read_once.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
@@ -15876,6 +18089,32 @@ user-definitions
                 profile_id_for(limits, &newest)?,
                 profile_id_for(limits, &pairs)?
             );
+            let intermediate = [
+                static_jump_targets_newest_key(profile(name)),
+                static_jump_targets_semantic_key(profile(name)),
+                indirect_tail_targets_newest_key(profile(name)),
+                indirect_tail_targets_semantic_key(profile(name)),
+                strict_callee_proofs_newest_key(profile(name)),
+                strict_callee_proofs_semantic_key(profile(name)),
+                callee_saved_table_bases_newest_key(profile(name)),
+                callee_saved_table_bases_semantic_key(profile(name)),
+                callee_preserved_regs_newest_key(profile(name)),
+                callee_preserved_regs_semantic_key(profile(name)),
+                unread_unknown_bits_newest_key(profile(name)),
+                unread_unknown_bits_semantic_key(profile(name)),
+                strict_shown_arity_newest_key(profile(name)),
+                strict_shown_arity_semantic_key(profile(name)),
+                shown_arity_newest_key(profile(name)),
+                shown_arity_semantic_key(profile(name)),
+                recorded_answers_newest_key(profile(name)),
+                recorded_answers_semantic_key(profile(name)),
+                recorded_answers_on_float_results_newest_key(profile(name)),
+                recorded_answers_on_float_results_semantic_key(profile(name)),
+                aapcs64_float_results_v1_newest_key(profile(name)),
+                aapcs64_float_results_v1_semantic_key(profile(name)),
+            ];
+            assert_eq!(&all[12..12 + intermediate.len()], intermediate);
+            let all = &all[intermediate.len()..];
             // A v125 plan made before the pair-results layer: the mixed
             // Boolean-arithmetic key with the marker.
             let mba = mba_add_newest_key(profile(name));
@@ -15898,6 +18137,22 @@ user-definitions
                 profile_id_for(limits, &newest)?,
                 profile_id_for(limits, &uses)?
             );
+            let intermediate = [
+                extended_abi_arity_newest_key(profile(name)),
+                extended_abi_arity_semantic_key(profile(name)),
+                var_storage_newest_key(profile(name)),
+                var_storage_semantic_key(profile(name)),
+                merged_exits_newest_key(profile(name)),
+                merged_exits_semantic_key(profile(name)),
+                sliced_strings_newest_key(profile(name)),
+                sliced_strings_semantic_key(profile(name)),
+                callee_arity_newest_key(profile(name)),
+                callee_arity_semantic_key(profile(name)),
+                field_types_newest_key(profile(name)),
+                field_types_semantic_key(profile(name)),
+            ];
+            assert_eq!(&keys[2..2 + intermediate.len()], intermediate);
+            let keys = &keys[intermediate.len()..];
             // A v125 plan made before the use-types layer: the
             // return-types key with the marker.
             let returns = return_types_newest_key(profile(name));
@@ -16014,188 +18269,6 @@ user-definitions
     }
 
     #[test]
-    fn v130_is_v126_over_closure_graphs_and_v98_keeps_the_key_of_v91() -> Result<()> {
-        let fixture = Fixture::build(62);
-        let limits = DiscoveryLimits::default();
-        // v130: v126's key under its own name, with the v125 discovery
-        // marker, over the graphs of the no-return closure (issue #24,
-        // `PreElfPltExports` since v132).
-        let newest = fixture.prepare_newest(ELF_X64_NORETURN_CLOSURE_SWEEP_PROFILE);
-        assert_eq!(
-            newest.sweep_id,
-            profile_id_for(
-                limits,
-                &newest_key(profile(ELF_X64_NORETURN_CLOSURE_SWEEP_PROFILE))
-            )?
-        );
-        assert!(ELF_X64_NORETURN_CLOSURE_SWEEP_PROFILE.ends_with("+image-sweep-v130"));
-        assert!(is_sealed_profile(ELF_X64_NORETURN_CLOSURE_SWEEP_PROFILE));
-        assert_eq!(
-            newest_key(profile(ELF_X64_NORETURN_CLOSURE_SWEEP_PROFILE))
-                .discovery
-                .as_deref(),
-            Some(STUB_PADDING_DISCOVERY)
-        );
-        let runner = SweepRunner::open(&fixture.root, &fixture.binary_id, &newest.sweep_id)?;
-        assert!(runner.writable && runner.batched);
-        assert!(matches!(
-            runner.context.analysis_profile,
-            AnalysisProfile::PreElfPltExports
-        ));
-        let mut renamed = profile(ELF_X64_FLOAT_VALUES_SWEEP_PROFILE);
-        renamed.name = ELF_X64_NORETURN_CLOSURE_SWEEP_PROFILE.to_owned();
-        assert_eq!(profile(ELF_X64_NORETURN_CLOSURE_SWEEP_PROFILE), renamed);
-        // v126, the default before, keeps its key, its id and its graphs.
-        let default = fixture.prepare_newest(ELF_X64_FLOAT_VALUES_SWEEP_PROFILE);
-        assert_eq!(
-            default.sweep_id,
-            profile_id_for(
-                limits,
-                &newest_key(profile(ELF_X64_FLOAT_VALUES_SWEEP_PROFILE))
-            )?
-        );
-        assert_ne!(default.sweep_id, newest.sweep_id);
-        assert!(ELF_X64_FLOAT_VALUES_SWEEP_PROFILE.ends_with("+image-sweep-v126"));
-        assert_eq!(
-            newest_key(profile(ELF_X64_FLOAT_VALUES_SWEEP_PROFILE))
-                .discovery
-                .as_deref(),
-            Some(STUB_PADDING_DISCOVERY)
-        );
-        // New plans of every ELF x86-64 sweep take the newest semantic key:
-        // pair results, valid C and source structure over mixed
-        // Boolean-arithmetic.
-        for name in [
-            ELF_X64_FLOAT_VALUES_SWEEP_PROFILE,
-            ELF_X64_NORETURN_CLOSURE_SWEEP_PROFILE,
-            ELF_X64_PLT_EXPORTS_SWEEP_PROFILE,
-        ] {
-            let semantic =
-                semantic_profiles::profile(newest_key(profile(name)).semantic_profile).unwrap();
-            assert!(semantic.has_valid_c() && semantic.has_pair_results());
-            assert!(semantic.has_source_structure());
-        }
-        assert!(READABLE_SWEEP_PROFILE.ends_with("+image-sweep-v98"));
-        let runner = SweepRunner::open(&fixture.root, &fixture.binary_id, &default.sweep_id)?;
-        assert!(runner.writable && runner.batched);
-        assert!(matches!(
-            runner.context.analysis_profile,
-            AnalysisProfile::PreXbeKernelImports
-        ));
-        // v98 is v91's key with the readable twin of v91's dispatcher.
-        let v91 = profile(PE_X64_VEX_EXTRACT_SWEEP_PROFILE);
-        let v98 = profile(READABLE_SWEEP_PROFILE);
-        let readable = semantic_profiles::profile(v98.semantic_profile).unwrap();
-        assert!(readable.is_readable());
-        assert_eq!(
-            semantic_profiles::without_readable(readable).id,
-            v91.semantic_profile
-        );
-        let mut expected = v91;
-        expected.name = v98.name.clone();
-        expected.semantic_profile = v98.semantic_profile;
-        assert_eq!(v98, expected);
-        // The graphs are v98's; the pseudocode is row 83's. v98 keeps its
-        // key and its planned rows.
-        let old = fixture.prepare_profile(READABLE_SWEEP_PROFILE);
-        for id in [&old.sweep_id, &default.sweep_id] {
-            assert_eq!(
-                run_sweep_slice(&fixture.root, &fixture.binary_id, id, 8)?.pending,
-                0
-            );
-        }
-        let rows = |id: &str| -> Result<Vec<SweepResult>> {
-            Ok(
-                read_sweep_page(&fixture.root, &fixture.binary_id, id, 0, 8)?
-                    .entries
-                    .into_iter()
-                    .filter_map(|entry| entry.result)
-                    .collect(),
-            )
-        };
-        let (old_rows, new_rows) = (rows(&old.sweep_id)?, rows(&default.sweep_id)?);
-        assert_eq!(old_rows.len(), new_rows.len());
-        for (old, new) in old_rows.iter().zip(&new_rows) {
-            assert_eq!(old.graph_artifact_id, new.graph_artifact_id);
-            assert_ne!(old.decompilation_artifact_id, new.decompilation_artifact_id);
-            // Row 83 reports a floating-point value that reaches a return
-            // without being shown (here the entry value of a bare return) or
-            // a call argument it does not place; it never makes a row more
-            // complete than v98 did.
-            assert!(
-                new.status == old.status
-                    || (old.status == SweepResultStatus::Complete
-                        && new.status == SweepResultStatus::Partial),
-                "{:#x}: {:?} -> {:?}",
-                old.address,
-                old.status,
-                new.status
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn explicit_call_arguments_sweep_keeps_historical_pins() -> Result<()> {
-        let fixture = Fixture::build(62);
-        let archived = fixture.prepare_profile(READABLE_SWEEP_PROFILE);
-        let current = fixture.prepare();
-        assert_ne!(archived.sweep_id, current.sweep_id);
-        assert_eq!(archived.candidate_count, current.candidate_count);
-        let root = &fixture.root;
-        let binary = &fixture.binary_id;
-        let read = |id: &str| -> Result<(String, String, String)> {
-            assert_eq!(run_sweep_slice(root, binary, id, 8)?.pending, 0);
-            let row = read_sweep_page(root, binary, id, 0, 8)?
-                .entries
-                .into_iter()
-                .find(|row| row.candidate.address == 0x1000)
-                .and_then(|row| row.result)
-                .context("missing sweep entry")?;
-            let decomp = row
-                .decompilation_artifact_id
-                .context("missing pseudocode")?;
-            let page = crate::decomp_store::read_decompilation_page(
-                root,
-                binary,
-                row.address,
-                &decomp,
-                0,
-                128,
-            )?;
-            let text = page
-                .lines
-                .iter()
-                .map(|line| line.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            Ok((
-                row.graph_artifact_id.context("missing graph")?,
-                decomp,
-                text,
-            ))
-        };
-        let before = read(&archived.sweep_id)?;
-        let after = read(&current.sweep_id)?;
-        // v126, the default before v130, keeps the archived graph. The
-        // default since saves the same function under another analyzer's
-        // graph id (issues #24 and #25), with v126's text.
-        let previous = fixture.prepare_newest(ELF_X64_FLOAT_VALUES_SWEEP_PROFILE);
-        assert_ne!(previous.sweep_id, current.sweep_id);
-        let previous = read(&previous.sweep_id)?;
-        assert_eq!(before.0, previous.0);
-        assert_ne!(before.0, after.0);
-        assert_eq!(previous.2, after.2);
-        assert_ne!(before.1, after.1);
-        assert!(before.2.contains("sub_1007()"), "{}", before.2);
-        // The valid-C layer: the callee's closed body reads nothing.
-        assert!(after.2.contains("return sub_1007();"), "{}", after.2);
-        assert_eq!(read(&archived.sweep_id)?, before);
-        assert_eq!(fixture.prepare().sweep_id, current.sweep_id);
-        Ok(())
-    }
-
-    #[test]
     fn a_float_return_survives_in_the_durable_sweep_of_an_elf_x86_64_image() -> Result<()> {
         // cvtsi2sd xmm0, edi; ret: a System V AMD64 double return.
         let fixture = Fixture::build_with_code(62, &[0xf2, 0x0f, 0x2a, 0xc7, 0xc3]);
@@ -16245,6 +18318,254 @@ user-definitions
             read(&current.sweep_id)?,
             (new_status, new_decompilation, new_text)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn v130_is_v126_over_closure_graphs_and_v98_keeps_the_key_of_v91() -> Result<()> {
+        let fixture = Fixture::build(62);
+        let limits = DiscoveryLimits::default();
+        // v130: v126's key under its own name, with the v125 discovery
+        // marker, over the graphs of the no-return closure (issue #24,
+        // `PreElfPltExports` since v132).
+        let newest = fixture.prepare_newest(ELF_X64_NORETURN_CLOSURE_SWEEP_PROFILE);
+        assert_eq!(
+            newest.sweep_id,
+            profile_id_for(
+                limits,
+                &newest_key(profile(ELF_X64_NORETURN_CLOSURE_SWEEP_PROFILE))
+            )?
+        );
+        assert!(ELF_X64_NORETURN_CLOSURE_SWEEP_PROFILE.ends_with("+image-sweep-v130"));
+        assert!(is_sealed_profile(ELF_X64_NORETURN_CLOSURE_SWEEP_PROFILE));
+        assert_eq!(
+            newest_key(profile(ELF_X64_NORETURN_CLOSURE_SWEEP_PROFILE))
+                .discovery
+                .as_deref(),
+            Some(STUB_PADDING_DISCOVERY)
+        );
+        let runner = SweepRunner::open(&fixture.root, &fixture.binary_id, &newest.sweep_id)?;
+        assert!(runner.writable && runner.batched);
+        assert!(matches!(
+            runner.context.analysis_profile,
+            AnalysisProfile::PreElfPltExports
+        ));
+        let mut renamed = profile(ELF_X64_FLOAT_VALUES_SWEEP_PROFILE);
+        renamed.name = ELF_X64_NORETURN_CLOSURE_SWEEP_PROFILE.to_owned();
+        assert_eq!(profile(ELF_X64_NORETURN_CLOSURE_SWEEP_PROFILE), renamed);
+        // v126, the default before, keeps its key, its id and its graphs.
+        let default = fixture.prepare_newest(ELF_X64_ROW_BOUNDS_SWEEP_PROFILE);
+        assert_eq!(
+            default.sweep_id,
+            profile_id_for(
+                limits,
+                &newest_key(profile(ELF_X64_ROW_BOUNDS_SWEEP_PROFILE))
+            )?
+        );
+        assert!(ELF_X64_ROW_BOUNDS_SWEEP_PROFILE.ends_with("+image-sweep-v200"));
+        assert!(ELF_X64_RUST_TABLES_SWEEP_PROFILE.ends_with("+image-sweep-v199"));
+        assert_ne!(
+            default.sweep_id,
+            profile_id_for(
+                limits,
+                &newest_key(profile(ELF_X64_RUST_TABLES_SWEEP_PROFILE))
+            )?
+        );
+        assert!(ELF_X64_STRICT_TRAP_SWEEP_PROFILE.ends_with("+image-sweep-v197"));
+        assert_ne!(
+            default.sweep_id,
+            profile_id_for(
+                limits,
+                &newest_key(profile(ELF_X64_STRICT_TRAP_SWEEP_PROFILE))
+            )?
+        );
+        assert!(ELF_X64_TRAP_NORETURN_SWEEP_PROFILE.ends_with("+image-sweep-v195"));
+        assert_ne!(
+            default.sweep_id,
+            profile_id_for(
+                limits,
+                &latest_semantic_key(profile(ELF_X64_ROW_BOUNDS_SWEEP_PROFILE))
+            )?
+        );
+        assert_ne!(
+            default.sweep_id,
+            profile_id_for(
+                limits,
+                &newest_key(profile(ELF_X64_TRAP_NORETURN_SWEEP_PROFILE))
+            )?
+        );
+        assert_ne!(
+            default.sweep_id,
+            profile_id_for(
+                limits,
+                &newest_key(profile(ELF_X64_AVX512_X87_SWEEP_PROFILE))
+            )?
+        );
+        assert_ne!(
+            default.sweep_id,
+            profile_id_for(limits, &newest_key(profile(READABLE_SWEEP_PROFILE)))?
+        );
+        let previous = prior_semantic_key(profile(READABLE_SWEEP_PROFILE));
+        assert_ne!(default.sweep_id, profile_id_for(limits, &previous)?);
+        // New plans of every ELF x86-64 sweep take the newest semantic key:
+        // pair results, valid C and source structure over mixed
+        // Boolean-arithmetic.
+        for name in [
+            ELF_X64_FLOAT_VALUES_SWEEP_PROFILE,
+            ELF_X64_NORETURN_CLOSURE_SWEEP_PROFILE,
+            ELF_X64_PLT_EXPORTS_SWEEP_PROFILE,
+        ] {
+            let semantic =
+                semantic_profiles::profile(newest_key(profile(name)).semantic_profile).unwrap();
+            assert!(semantic.has_valid_c() && semantic.has_pair_results());
+            assert!(semantic.has_source_structure());
+        }
+        assert!(READABLE_SWEEP_PROFILE.ends_with("+image-sweep-v98"));
+        let runner = SweepRunner::open(&fixture.root, &fixture.binary_id, &default.sweep_id)?;
+        assert!(runner.writable && runner.batched);
+        assert!(matches!(
+            runner.context.analysis_profile,
+            AnalysisProfile::PreElfClosure
+        ));
+        // v98 is v91's key with the readable twin of v91's dispatcher.
+        let v91 = profile(PE_X64_VEX_EXTRACT_SWEEP_PROFILE);
+        let v98 = profile(READABLE_SWEEP_PROFILE);
+        let readable = semantic_profiles::profile(v98.semantic_profile).unwrap();
+        assert!(readable.is_readable());
+        assert_eq!(
+            semantic_profiles::without_readable(readable).id,
+            v91.semantic_profile
+        );
+        let mut expected = v91;
+        expected.name = v98.name.clone();
+        expected.semantic_profile = v98.semantic_profile;
+        assert_eq!(v98, expected);
+        // v144's graphs are v70's; the pseudocode is the readable twin's.
+        // v146 names its graphs with its own analyzer; a v144 plan opens
+        // under `PreTrapNoReturn` and keeps v70's.
+        let old = fixture.prepare_profile(SWEEP_PROFILE);
+        let v144 = fixture.prepare_profile(ELF_X64_AVX512_X87_SWEEP_PROFILE);
+        let v146 = fixture.prepare_profile(ELF_X64_TRAP_NORETURN_SWEEP_PROFILE);
+        let v148 = fixture.prepare_profile(ELF_X64_STRICT_TRAP_SWEEP_PROFILE);
+        let v150 = fixture.prepare_profile(ELF_X64_RUST_TABLES_SWEEP_PROFILE);
+        assert!(matches!(
+            SweepRunner::open(&fixture.root, &fixture.binary_id, &v150.sweep_id)?
+                .context
+                .analysis_profile,
+            AnalysisProfile::PreRowBounds
+        ));
+        assert!(matches!(
+            SweepRunner::open(&fixture.root, &fixture.binary_id, &v148.sweep_id)?
+                .context
+                .analysis_profile,
+            AnalysisProfile::PreRustTables
+        ));
+        assert!(matches!(
+            SweepRunner::open(&fixture.root, &fixture.binary_id, &v144.sweep_id)?
+                .context
+                .analysis_profile,
+            AnalysisProfile::PreTrapNoReturn
+        ));
+        assert!(matches!(
+            SweepRunner::open(&fixture.root, &fixture.binary_id, &v146.sweep_id)?
+                .context
+                .analysis_profile,
+            AnalysisProfile::PreStrictTraps
+        ));
+        for id in [&old.sweep_id, &default.sweep_id] {
+            assert_eq!(
+                run_sweep_slice(&fixture.root, &fixture.binary_id, id, 8)?.pending,
+                0
+            );
+        }
+        for retired in [&v144, &v146, &v148, &v150] {
+            assert!(
+                run_sweep_slice(&fixture.root, &fixture.binary_id, &retired.sweep_id, 8).is_err()
+            );
+            assert_eq!(
+                sweep_progress(&fixture.root, &fixture.binary_id, &retired.sweep_id)?.pending,
+                retired.pending
+            );
+        }
+        let rows = |id: &str| -> Result<Vec<SweepResult>> {
+            Ok(
+                read_sweep_page(&fixture.root, &fixture.binary_id, id, 0, 8)?
+                    .entries
+                    .into_iter()
+                    .filter_map(|entry| entry.result)
+                    .collect(),
+            )
+        };
+        let old_rows = rows(&old.sweep_id)?;
+        let new_rows = rows(&default.sweep_id)?;
+        assert_eq!(old_rows.len(), new_rows.len());
+        for (old, new) in old_rows.iter().zip(&new_rows) {
+            // The new float row tracks an unrendered value at a bare return.
+            assert_eq!(old.status, SweepResultStatus::Complete);
+            let expected = match new.address {
+                0x1000 => SweepResultStatus::Complete,
+                0x1007 => SweepResultStatus::Partial,
+                other => panic!("unexpected sweep entry {other:#x}"),
+            };
+            assert_eq!(new.status, expected, "{:#x}", new.address);
+            assert_ne!(old.graph_artifact_id, new.graph_artifact_id);
+            assert_ne!(old.decompilation_artifact_id, new.decompilation_artifact_id);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_call_arguments_sweep_keeps_historical_pins() -> Result<()> {
+        let fixture = Fixture::build(62);
+        let archived = fixture.prepare_profile(READABLE_SWEEP_PROFILE);
+        let current = fixture.prepare();
+        assert_ne!(archived.sweep_id, current.sweep_id);
+        assert_eq!(archived.candidate_count, current.candidate_count);
+        let root = &fixture.root;
+        let binary = &fixture.binary_id;
+        let read = |id: &str| -> Result<(String, String, String)> {
+            assert_eq!(run_sweep_slice(root, binary, id, 8)?.pending, 0);
+            let row = read_sweep_page(root, binary, id, 0, 8)?
+                .entries
+                .into_iter()
+                .find(|row| row.candidate.address == 0x1000)
+                .and_then(|row| row.result)
+                .context("missing sweep entry")?;
+            let decomp = row
+                .decompilation_artifact_id
+                .context("missing pseudocode")?;
+            let page = crate::decomp_store::read_decompilation_page(
+                root,
+                binary,
+                row.address,
+                &decomp,
+                0,
+                128,
+            )?;
+            let text = page
+                .lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            Ok((
+                row.graph_artifact_id.context("missing graph")?,
+                decomp,
+                text,
+            ))
+        };
+        let before = read(&archived.sweep_id)?;
+        let after = read(&current.sweep_id)?;
+        assert_ne!(before.0, after.0);
+        assert_ne!(before.1, after.1);
+        assert!(before.2.contains("sub_1007()"), "{}", before.2);
+        // Under the current profile (`CALLEE_ARITY`), closed 0-argument
+        // callees are proved exact through `Recording::callee_arity` and no
+        // longer fall back to `sub_1007(?)`.
+        assert!(after.2.contains("sub_1007()"), "{}", after.2);
+        assert!(!after.2.contains("sub_1007(?)"), "{}", after.2);
+        assert_eq!(read(&archived.sweep_id)?, before);
+        assert_eq!(fixture.prepare().sweep_id, current.sweep_id);
         Ok(())
     }
 
@@ -16317,6 +18638,103 @@ user-definitions
             serde_json::to_value(new.entries)?
         );
         assert_eq!(fs::read(legacy_dir.join("manifest.json"))?, bytes);
+        Ok(())
+    }
+
+    /// A v146 plan, under shown arity (the shown-arity key of bit 85
+    /// over sweep v146), opens under this build with the rules it was made
+    /// with (`AnalysisProfile::PreStrictTraps` and its own semantic profile,
+    /// never the strict layer of bit 86) but is not resumed: its noreturn
+    /// rule was found wrong. Its manifest keeps its bytes.
+    #[test]
+    fn a_v146_plan_of_iteration_27_opens_under_its_own_rules_but_does_not_resume() -> Result<()> {
+        let fixture = Fixture::build(62);
+        let current = fixture.prepare();
+        let root = &fixture.root;
+        let binary_id = &fixture.binary_id;
+        let current_dir = sweep_dir(root, binary_id, &current.sweep_id)?;
+        let original = fs::read(current_dir.join("manifest.json"))?;
+        let mut plan: SealedPlan = serde_json::from_slice(sealed_body(&original)?.unwrap())?;
+        let key = shown_arity_newest_key(profile(ELF_X64_TRAP_NORETURN_SWEEP_PROFILE));
+        let id = profile_id_for(plan.discovery.limits, &key)?;
+        assert_ne!(id, current.sweep_id);
+        plan.sweep_id = id.clone();
+        plan.profile_version = ELF_X64_TRAP_NORETURN_SWEEP_PROFILE.to_owned();
+        plan.profile = key.clone();
+        let dir = sweep_dir(root, binary_id, &id)?;
+        fs::create_dir_all(dir.join("results"))?;
+        fs::create_dir_all(dir.join("claims"))?;
+        for entry in fs::read_dir(current_dir)? {
+            let entry = entry?;
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("inventory-")
+            {
+                fs::copy(entry.path(), dir.join(entry.file_name()))?;
+            }
+        }
+        let body = serde_json::to_vec(&plan)?;
+        let mut bytes = format!(
+            "{:x}
+",
+            Sha256::digest(&body)
+        )
+        .into_bytes();
+        bytes.extend(body);
+        fs::write(dir.join("manifest.json"), &bytes)?;
+
+        let runner = SweepRunner::open(root, binary_id, &id)?;
+        assert!(!runner.writable);
+        assert!(matches!(
+            runner.context.analysis_profile,
+            AnalysisProfile::PreStrictTraps
+        ));
+        let rendering = rendering_profile_of(Some(&key));
+        assert!(rendering.has_shown_arity() && !rendering.has_strict_shown_arity());
+        let pending = sweep_progress(root, binary_id, &id)?.pending;
+        assert!(pending > 0);
+        let error = run_sweep_slice(root, binary_id, &id, 8).unwrap_err();
+        assert!(error.to_string().contains("read-only"));
+        assert_eq!(sweep_progress(root, binary_id, &id)?.pending, pending);
+        assert_eq!(fs::read(dir.join("manifest.json"))?, bytes);
+        Ok(())
+    }
+
+    /// Plans of the callee preserved-registers layer alone (bit 88, whose
+    /// lowest-block proofs were found wrong) open but are not resumed;
+    /// those of bit 89 and of the current layer are.
+    #[test]
+    fn bit_57_plans_stay_readable_but_do_not_resume() -> Result<()> {
+        let fixture = Fixture::build_with_code(183, &0xd65f_03c0u32.to_le_bytes());
+        let (root, binary) = (&fixture.root, &fixture.binary_id);
+        let snapshot = open_snapshot(root, binary)?;
+        // Use an unaffected architecture to isolate the register rule.
+        let name = ELF_AARCH64_STRICT_CLOSURE_SWEEP_PROFILE;
+        for (key, resumes) in [
+            (callee_preserved_regs_semantic_key(profile(name)), false),
+            (callee_preserved_regs_newest_key(profile(name)), false),
+            (callee_saved_table_bases_newest_key(profile(name)), true),
+            (newest_key(profile(name)), true),
+        ] {
+            let plan = prepare_sweep_profile(
+                root,
+                binary,
+                DiscoveryLimits::default(),
+                key,
+                Some(&snapshot),
+                || ImageSource::resolve_in_store(root, &snapshot).map(SweepPlanImage::Stored),
+            )?;
+            let id = &plan.sweep_id;
+            assert_eq!(SweepRunner::open(root, binary, id)?.writable, resumes);
+            let run = run_sweep_slice(root, binary, id, 8);
+            if resumes {
+                assert_eq!(run?.pending, 0);
+            } else {
+                assert!(run.unwrap_err().to_string().contains("read-only"));
+                assert!(sweep_progress(root, binary, id)?.pending > 0);
+            }
+        }
         Ok(())
     }
 
@@ -16542,6 +18960,15 @@ user-definitions
         assert_eq!(done.processed_this_call, Some(2));
         assert_eq!(done.pending, 0);
         assert!(!directory.join("claims/chunk-0.lock").exists());
+    }
+
+    #[test]
+    fn claim_chunk_size_aligns_with_run_rows_on_large_sweeps() {
+        assert_eq!(claim_chunk_size_for(0), SMALL_CLAIM_CHUNK);
+        assert_eq!(claim_chunk_size_for(2047), SMALL_CLAIM_CHUNK);
+        assert_eq!(claim_chunk_size_for(2048), LARGE_CLAIM_CHUNK);
+        assert_eq!(LARGE_CLAIM_CHUNK, sweep_results::MAX_RUN_ROWS);
+        assert_eq!(claim_chunk_size_for(500_000), 256);
     }
 
     #[test]

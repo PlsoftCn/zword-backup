@@ -140,10 +140,8 @@ fn run_with(graph: &FunctionGraph, dispatcher: &'static SemanticProfile, image: 
 
 /// The text before the layer and with it.
 fn texts(graph: FunctionGraph, image: &Image) -> (String, String) {
-    let before = run_with(&graph, profile::before_use_types(), image);
-    // The layers above use types up to the source-expressions layer,
-    // which prints an `if` whose arms only set one variable as `?:`.
-    let after = run_with(&graph, profile::before_source_expressions(), image);
+    let before = run_with(&graph, profile::before_use_types_alone(), image);
+    let after = run_with(&graph, profile::current_alone(), image);
     assert!(after.profile.has_use_types());
     assert!(!before.profile.has_use_types());
     assert_eq!(after.decompilation.status, before.decompilation.status);
@@ -363,8 +361,11 @@ fn a_named_datum_given_to_a_structure_pointer_keeps_one_cast() {
         ]),
         &image,
     );
+    // The literal printer already gives the named datum one cast
+    // below the use-types layer.
     assert!(
-        before.contains("(struct s_1000_1 *)(uint64_t)&counter"),
+        before.contains("(struct s_1000_1 *)(uint64_t)&counter")
+            || before.contains("(struct s_1000_1 *)&counter"),
         "{before}"
     );
     assert!(after.contains("= (struct s_1000_1 *)&counter"), "{after}");

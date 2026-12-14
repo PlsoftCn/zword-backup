@@ -639,9 +639,10 @@ fn listed_functions_name_their_name_source() {
         ]}),
     );
     assert_eq!(applied["status"], "applied", "{applied}");
+    // The helper forwards the entry value of RDI to puts.
     let typed = server.call(
         "apply_type",
-        json!({"binary_id": id, "address": "0x400100", "signature": "int start_here(void)"}),
+        json!({"binary_id": id, "address": "0x400100", "signature": "int start_here(const char *message)"}),
     );
     assert_eq!(typed["status"], "applied", "{typed}");
     let listed = server.call(

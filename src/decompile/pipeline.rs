@@ -67,6 +67,9 @@ pub struct GraphSideInfo {
     /// lists: they are entered under Go's register convention.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub go_tail_targets: Vec<u64>,
+    /// Derived afresh from the IR and the recorded answers for both entries.
+    #[serde(skip)]
+    pub(crate) go_forwarder: bool,
     /// Direct callees and the registers outside the convention's preserved
     /// set each hands back unchanged, read from the callee's code by the
     /// analysis (see `crate::callee_effects`).
@@ -211,6 +214,7 @@ impl GraphSideInfo {
                 .collect(),
             tail_targets: Vec::new(),
             go_tail_targets: Vec::new(),
+            go_forwarder: false,
             darwin_stack_checks: Default::default(),
             terminal_noreturn_zero_args: Vec::new(),
             kept_across_calls: graph
@@ -267,6 +271,9 @@ impl GraphSideInfo {
             }
             if profile.has_terminal_noreturn_abi() {
                 side.terminal_noreturn_zero_args = terminal_noreturn_zero_args(graph, callees);
+            }
+            if profile.has_callee_saved_table_bases() {
+                super::table_bases::discharge(graph, &mut side.jump_tables, callees, profile);
             }
             if profile.renders_pe_catch_continuations() && pe_catch::has_continuations(graph) {
                 // The continuations are rendered after the body
@@ -588,6 +595,7 @@ pub fn run(graph: &FunctionGraph, context: &Context) -> Output {
 pub fn run_with(graph: &FunctionGraph, context: &Context, callees: &dyn CalleeSource) -> Output {
     super::cancel::scoped(context.token(), || {
         let profile = profile::for_graph_with_callees(context.profile, graph, callees);
+        // Row 84 names the PE32 import thunks a direct call reaches.
         let thunks = super::pe32_thunks::Pe32ImportThunks::for_profile(profile, callees);
         let callees: &dyn CalleeSource = match &thunks {
             Some(thunks) => thunks,
@@ -595,7 +603,7 @@ pub fn run_with(graph: &FunctionGraph, context: &Context, callees: &dyn CalleeSo
         };
         // The graph's evidence names the PLT stubs of the image's own
         // exports that it calls (issue #25).
-        let exports = super::elf_plt_exports::ElfPltExports::for_graph(graph, callees);
+        let exports = super::elf_plt_exports::ElfPltExports::for_profile(graph, callees, profile);
         let callees: &dyn CalleeSource = match &exports {
             Some(exports) => exports,
             None => callees,
@@ -767,47 +775,18 @@ pub fn run_owned_with(
     context: &Context,
     callees: &dyn CalleeSource,
 ) -> Output {
-    super::cancel::scoped(context.token(), || {
-        let profile = profile::for_graph_with_callees(context.profile, &graph, callees);
-        // Row 84 names the PE32 import thunks a direct call reaches.
-        let thunks = super::pe32_thunks::Pe32ImportThunks::for_profile(profile, callees);
-        let callees: &dyn CalleeSource = match &thunks {
-            Some(thunks) => thunks,
-            None => callees,
-        };
-        // The graph's evidence names the PLT stubs of the image's own
-        // exports that it calls (issue #25).
-        let exports = super::elf_plt_exports::ElfPltExports::for_graph(&graph, callees);
-        let callees: &dyn CalleeSource = match &exports {
-            Some(exports) => exports,
-            None => callees,
-        };
-        let ir = lift_function_for_profile(&graph, profile);
-        let side = GraphSideInfo::for_semantics(&graph, profile, callees);
-        let expected =
-            profile::has_go_recovery_profile(profile.id) && profile::graph_has_go_recovery(&graph);
-        let recovery = recovery_document(&graph, profile, expected);
-        let cleanup = cleanup_document(&graph, profile);
-        let continuations = exception_continuations(&graph, profile);
-        let parts = super::unwind_parts::report(&graph, profile, callees);
-        drop(graph);
-        with_unwind_parts(
-            with_detached_documents(
-                with_exception_continuations(
-                    run_lifted(ir, side, profile, callees),
-                    continuations,
-                    profile,
-                    callees,
-                ),
-                recovery,
-                expected,
-                cleanup,
-            ),
-            parts,
-            profile,
-            callees,
-        )
-    })
+    let mut scratch = super::scratch::DecompileScratch::default();
+    run_owned_with_scratch(graph, context, callees, &mut scratch)
+}
+
+/// As [`run_owned_with`], reusing per-worker scratch buffers across functions.
+pub(crate) fn run_owned_with_scratch(
+    graph: FunctionGraph,
+    context: &Context,
+    callees: &dyn CalleeSource,
+    scratch: &mut super::scratch::DecompileScratch,
+) -> Output {
+    run_owned_with_signature_scratch(graph, context, callees, None, scratch)
 }
 
 /// The signature the callee-types layer reads for a function
@@ -898,11 +877,28 @@ impl<'a> SignatureFork<'a> {
 /// unchanged; no stage after [`native`] can change the second text's
 /// status (no exception continuation, Go recovery document or PE resource
 /// note); and the run reaches the typed text.
+#[cfg(test)]
 pub(crate) fn run_owned_with_signature(
     graph: FunctionGraph,
     context: &Context,
     callees: &dyn CalleeSource,
+    fork: Option<&mut SignatureFork<'_>>,
+) -> Output {
+    run_owned_with_signature_scratch(
+        graph,
+        context,
+        callees,
+        fork,
+        &mut super::scratch::DecompileScratch::default(),
+    )
+}
+
+pub(crate) fn run_owned_with_signature_scratch(
+    graph: FunctionGraph,
+    context: &Context,
+    callees: &dyn CalleeSource,
     mut fork: Option<&mut SignatureFork<'_>>,
+    scratch: &mut super::scratch::DecompileScratch,
 ) -> Output {
     super::cancel::scoped(context.token(), || {
         let profile = profile::for_graph_with_callees(context.profile, &graph, callees);
@@ -914,7 +910,7 @@ pub(crate) fn run_owned_with_signature(
         };
         // The graph's evidence names the PLT stubs of the image's own
         // exports that it calls (issue #25).
-        let exports = super::elf_plt_exports::ElfPltExports::for_graph(&graph, callees);
+        let exports = super::elf_plt_exports::ElfPltExports::for_profile(&graph, callees, profile);
         let callees: &dyn CalleeSource = match &exports {
             Some(exports) => exports,
             None => callees,
@@ -959,16 +955,25 @@ pub(crate) fn run_owned_with_signature(
             .as_ref()
             .map(|fork| fork.callees)
             .filter(|_| exports.is_some())
-            .and_then(|inner| super::elf_plt_exports::ElfPltExports::for_graph(&graph, inner));
+            .and_then(|inner| {
+                super::elf_plt_exports::ElfPltExports::for_profile(&graph, inner, profile)
+            });
         drop(graph);
         let output = match (fork, fork_exports.as_ref()) {
             (Some(fork), Some(named)) => {
                 let mut named_fork = fork.with_callees(named);
-                let output = run_lifted_forked(ir, side, profile, callees, Some(&mut named_fork));
+                let output = run_lifted_with_scratch(
+                    ir,
+                    side,
+                    profile,
+                    callees,
+                    scratch,
+                    Some(&mut named_fork),
+                );
                 fork.answer = named_fork.answer;
                 output
             }
-            (fork, _) => run_lifted_forked(ir, side, profile, callees, fork),
+            (fork, _) => run_lifted_with_scratch(ir, side, profile, callees, scratch, fork),
         };
         with_unwind_parts(
             with_detached_documents(
@@ -1026,7 +1031,7 @@ pub(crate) fn read_signature(
         }
         // The graph's evidence names the PLT stubs of the image's own
         // exports that it calls (issue #25), as in `run_owned_with`.
-        let exports = super::elf_plt_exports::ElfPltExports::for_graph(&graph, callees);
+        let exports = super::elf_plt_exports::ElfPltExports::for_profile(&graph, callees, profile);
         let callees: &dyn CalleeSource = match &exports {
             Some(exports) => exports,
             None => callees,
@@ -1043,11 +1048,12 @@ pub(crate) fn read_signature(
         let ir = lift_function_for_profile(&graph, profile);
         let side = GraphSideInfo::for_semantics(&graph, profile, callees);
         drop(graph);
-        drop(run_lifted_forked(
+        drop(run_lifted_with_scratch(
             ir,
             side,
             profile,
             callees,
+            &mut super::scratch::DecompileScratch::default(),
             Some(&mut fork),
         ));
         // A run that did not reach the typed text (a fallback, no emitter,
@@ -1101,10 +1107,21 @@ fn exception_continuations(
 /// that could not be cut out of the graph, a routine that is partial and a
 /// text that does not fit are each a reason of the function.
 fn with_exception_continuations(
+    output: Output,
+    sections: Vec<pe_catch::Section>,
+    profile: &'static SemanticProfile,
+    callees: &dyn CalleeSource,
+) -> Output {
+    let mut scratch = super::scratch::DecompileScratch::default();
+    with_exception_continuations_scratch(output, sections, profile, callees, &mut scratch)
+}
+
+fn with_exception_continuations_scratch(
     mut output: Output,
     sections: Vec<pe_catch::Section>,
     profile: &'static SemanticProfile,
     callees: &dyn CalleeSource,
+    scratch: &mut super::scratch::DecompileScratch,
 ) -> Output {
     if sections.is_empty() {
         return output;
@@ -1164,7 +1181,7 @@ fn with_exception_continuations(
         let ir = lift_function_for_profile(&graph, profile);
         let side = GraphSideInfo::for_semantics(&graph, profile, callees);
         drop(graph);
-        let routine = run_lifted(ir, side, profile, callees);
+        let routine = run_lifted_with_scratch(ir, side, profile, callees, scratch, None);
         if routine.fallback.is_some()
             || matches!(
                 routine.decompilation.status,
@@ -1230,6 +1247,7 @@ fn with_exception_continuations(
             total.abi_assumed_calls += part.abi_assumed_calls;
             total.prototype_calls += part.prototype_calls;
             total.documented_arc_signature_calls += part.documented_arc_signature_calls;
+            total.import_abi_table_bases += part.import_abi_table_bases;
             total.summary_calls += part.summary_calls;
             total.heuristic_arity_calls += part.heuristic_arity_calls;
             total.alias_assumptions += part.alias_assumptions;
@@ -1318,15 +1336,16 @@ fn run_lifted(
     profile: &'static SemanticProfile,
     callees: &dyn CalleeSource,
 ) -> Output {
-    run_lifted_forked(ir, side, profile, callees, None)
+    let mut scratch = super::scratch::DecompileScratch::default();
+    run_lifted_with_scratch(ir, side, profile, callees, &mut scratch, None)
 }
 
-/// [`run_lifted`], answering `fork` (see [`native_forked`]).
-fn run_lifted_forked(
+fn run_lifted_with_scratch(
     ir: FunctionIr,
     side: Option<GraphSideInfo>,
     profile: &'static SemanticProfile,
     callees: &dyn CalleeSource,
+    scratch: &mut super::scratch::DecompileScratch,
     fork: Option<&mut SignatureFork<'_>>,
 ) -> Output {
     if profile.is_legacy() {
@@ -1353,12 +1372,11 @@ fn run_lifted_forked(
     let options = BuildOptions {
         call_results: profile.passes.contains(PassSet::CALLS),
         aarch64_ccmp_flags: profile.has_readable_structure(),
+        aarch64_fp_slices: profile.has_float_slices()
+            || side.as_ref().is_none_or(|graph| graph.format != "macho"),
         ..BuildOptions::default()
     };
-    let mut output = match fork {
-        Some(fork) => native_forked(ir, side, profile, &options, callees, Some(fork)),
-        None => native(ir, side, profile, &options, callees),
-    };
+    let mut output = native_with_scratch(ir, side, profile, &options, callees, scratch, fork);
     super::resource_calls::annotate(&mut output, callees);
     output
 }
@@ -1427,6 +1445,7 @@ fn confidence(calls: &CallTable, stats: &EmitStats, hidden_saves: usize) -> Conf
     });
     ConfidenceSummary {
         abi_assumed_calls,
+        import_abi_table_bases: 0,
         prototype_calls: count(|call| call.arity == Source::Prototype),
         documented_arc_signature_calls: count(|call| {
             call.signature_evidence == Some(calls::SignatureEvidence::ObjcArcRuntimeContract)
@@ -1493,38 +1512,38 @@ fn call_shapes(
     objc_arc_calls: &std::collections::BTreeMap<u64, calls::ObjcArcRegister>,
     arc_contracts: bool,
     use_types: bool,
-    tail_pointers: bool,
+    (tail_targets, static_targets, pointers): (bool, bool, bool),
     schema: u32,
 ) {
     calls::prepare(function, side, schema);
-    super::structure_tail::indirect_tail_calls(function, side, use_types, tail_pointers, schema);
+    // The static-jump-targets layer also counts the starts the image's
+    // function table declares.
+    let declared = super::structure_tail::DeclaredStarts(callees);
+    let known: Option<&dyn CalleeSource> = match (tail_targets, static_targets) {
+        (true, true) => Some(&declared),
+        (true, false) => Some(callees),
+        (false, _) => None,
+    };
+    super::structure_tail::indirect_tail_calls(function, side, use_types, known, pointers, schema);
     super::structure_tail::fragment_exits(function, side);
     super::structure_tail::function_ends(function, side);
     calls::complete_tail_inputs(function);
     calls::keep_go_runtime_registers(function, callees);
     super::narrow_args::narrow_arguments(function);
-    super::call_results::name_extra_results_with_objc_arc(function, side, objc_arc_calls);
+    super::call_results::name_extra_results_with_objc_arc(function, side, callees, objc_arc_calls);
     if arc_contracts {
         calls::forget_void_results(function, callees);
     }
 }
 
-/// The floating-point registers this profile reports under, when it has
-/// such a pass for the function.
-///
-/// Rows 72 to 82 select only PE32+ x86-64 graphs and use the Microsoft x64
-/// registers. Row 83 selects the System V AMD64 and AAPCS64 graphs. A
-/// function of such a graph that follows Go's register convention returns
-/// its floating-point result in XMM0 (amd64) or V0 (arm64): row 83 reads
-/// that return register only, since Go assigns argument registers by its
-/// own signature.
 fn float_convention(
     profile: &'static SemanticProfile,
     ir: &FunctionIr,
     side: Option<&GraphSideInfo>,
 ) -> Option<super::xmm_results::FloatConvention> {
     let base = profile::base_profile_id(profile.id);
-    if profile.renders_xmm_values()
+    if (profile.renders_xmm_values()
+        && side.is_none_or(|s| s.format == "pe" && s.architecture == "x86_64"))
         || matches!(
             base,
             profile::X86_PACKED_CONVERT_PROFILE | profile::PE_CATCH_CONTINUATION_PROFILE
@@ -1532,7 +1551,7 @@ fn float_convention(
     {
         return Some(super::xmm_results::FloatConvention::MicrosoftX64);
     }
-    if base != profile::SYSTEM_FLOAT_VALUES_PROFILE {
+    if !profile.renders_float_returns() {
         return None;
     }
     let side = side?;
@@ -1543,6 +1562,7 @@ fn float_convention(
 
 /// The native pipeline with explicit build options. Tests use it to reach
 /// the resource fallback.
+#[cfg(test)]
 pub(crate) fn native(
     ir: FunctionIr,
     side: Option<GraphSideInfo>,
@@ -1550,7 +1570,8 @@ pub(crate) fn native(
     options: &BuildOptions,
     callees: &dyn CalleeSource,
 ) -> Output {
-    native_forked(ir, side, profile, options, callees, None)
+    let mut scratch = super::scratch::DecompileScratch::default();
+    native_with_scratch(ir, side, profile, options, callees, &mut scratch, None)
 }
 
 /// The mode and enabled evidence for tail-call boundaries of an ARM32 graph.
@@ -1569,12 +1590,13 @@ fn arm_starts(
 
 /// [`native`], answering `fork` from the same recovered function when the
 /// run reaches the typed-text stage.
-fn native_forked(
+fn native_with_scratch(
     mut ir: FunctionIr,
     mut side: Option<GraphSideInfo>,
     profile: &'static SemanticProfile,
     options: &BuildOptions,
     callees: &dyn CalleeSource,
+    scratch: &mut super::scratch::DecompileScratch,
     mut fork: Option<&mut SignatureFork<'_>>,
 ) -> Output {
     // The valid-C layer: the x87 register-clearing runs change no tracked
@@ -1618,6 +1640,8 @@ fn native_forked(
             }
             side.tail_targets = starts;
             side.go_tail_targets = go_tail_targets(&ir, side, callees);
+            side.go_forwarder =
+                profile.has_go_tail_inputs() && super::tailcall::go_forwarder(&ir, side, callees);
         }
         calls::assume_go_register_abi(&mut ir, side.as_ref());
         if let Some(side) = side.as_ref() {
@@ -1637,10 +1661,8 @@ fn native_forked(
             side.darwin_stack_checks.clone()
         });
     let keeps_stack_check_x12 = profile::keeps_darwin_stack_check_x12(profile.id);
-    // The floating-point registers whose values the text will show: the
-    // Microsoft x64 rows render arguments and returns (row 74), row 83
-    // renders only the return values of the System V AMD64 and AAPCS64
-    // conventions.
+    // The places that need a floating-point value the text would not show:
+    // the builder observes the value there, so that it can be rendered.
     let float_convention = float_convention(profile, &ir, side.as_ref());
     // Row 83 also observes the value the function received in its
     // floating-point return register and the value a call leaves there;
@@ -1649,7 +1671,8 @@ fn native_forked(
     // 60 lift records. An older IR (a stored legacy graph or a synthetic
     // test IR) has no such evidence: only what its instructions wrote is
     // observed, as under the Microsoft rows.
-    let observed = if profile::base_profile_id(profile.id) == profile::SYSTEM_FLOAT_VALUES_PROFILE
+    let observed = if float_convention
+        .is_some_and(|abi| abi != super::xmm_results::FloatConvention::MicrosoftX64)
         && ir.schema_version >= profile.ir_schema
     {
         super::xmm_results::Observed::EntryAndResults
@@ -1659,7 +1682,13 @@ fn native_forked(
     let renders_float_returns = profile.renders_float_returns();
     let float_sites_from =
         |ir: &FunctionIr, entries: &[super::xmm_results::Hidden]| match float_convention {
-            Some(_) if renders_float_returns && profile.renders_xmm_values() => {
+            Some(abi)
+                if renders_float_returns
+                    && (abi == super::xmm_results::FloatConvention::MicrosoftX64
+                        || (abi == super::xmm_results::FloatConvention::SysVAmd64
+                            && profile.has_extended_abi_arity()
+                            && !profile.has_floats_and_saves())) =>
+            {
                 super::xmm_results::sites_from(entries)
             }
             // Row 83 places no argument: the positional rule its calls
@@ -1731,7 +1760,9 @@ fn native_forked(
     if let Some(side) = side.as_mut() {
         side.float_sites = sites.clone();
     }
-    let mut built = ssa_build::build_with_float_sites(
+    let go_spills = (calls_pass && profile.has_go_spills()).then_some(callees);
+    let go_bounds = (calls_pass && profile.has_bounds_registers()).then_some(callees);
+    let mut built = ssa_build::build_with_float_sites_scratch(
         &ir,
         options,
         &objc_arc_calls,
@@ -1740,6 +1771,9 @@ fn native_forked(
         side.as_ref()
             .map_or(&[][..], |side| &side.callee_overwrites_preserved),
         &sites,
+        go_spills,
+        go_bounds,
+        &mut scratch.ssa,
     );
     // Construction work spent on builds that were discarded for a retry,
     // charged against the function's budget with the kept build's own.
@@ -1752,7 +1786,11 @@ fn native_forked(
             &objc_arc_calls,
             profile.has_objc_arc_contracts(),
             profile.has_use_types(),
-            profile.has_tail_pointers(),
+            (
+                profile.has_indirect_tail_targets(),
+                profile.has_static_jump_targets(),
+                profile.has_tail_pointers(),
+            ),
             ir.schema_version,
         );
         // A start left out whose jump is not in tail position is no tail
@@ -1805,6 +1843,8 @@ fn native_forked(
                 trimmed_side.tail_targets =
                     super::tailcall::trim_except(&mut again, callees, &kept, arm_starts);
                 trimmed_side.go_tail_targets = go_tail_targets(&again, &trimmed_side, callees);
+                trimmed_side.go_forwarder = profile.has_go_tail_inputs()
+                    && super::tailcall::go_forwarder(&again, &trimmed_side, callees);
                 calls::assume_go_register_abi(&mut again, Some(&trimmed_side));
                 calls::assume_aapcs32_vfp(&mut again, Some(&trimmed_side));
                 crate::callee_effects::keep_across_calls(
@@ -1837,7 +1877,7 @@ fn native_forked(
                     retry_sites.second_returns = plan.returns.clone();
                 }
                 trimmed_side.float_sites = retry_sites.clone();
-                let Ok(mut retried) = ssa_build::build_with_float_sites(
+                let Ok(mut retried) = ssa_build::build_with_float_sites_scratch(
                     &again,
                     &retry_options,
                     &objc_arc_calls,
@@ -1845,6 +1885,9 @@ fn native_forked(
                     keeps_stack_check_x12,
                     &trimmed_side.callee_overwrites_preserved,
                     &retry_sites,
+                    go_spills,
+                    go_bounds,
+                    &mut scratch.ssa,
                 ) else {
                     // Out of budget (or otherwise failed): keep the build
                     // already made, whose refused jumps stay explicit
@@ -1858,7 +1901,11 @@ fn native_forked(
                     &objc_arc_calls,
                     profile.has_objc_arc_contracts(),
                     profile.has_use_types(),
-                    profile.has_tail_pointers(),
+                    (
+                        profile.has_indirect_tail_targets(),
+                        profile.has_static_jump_targets(),
+                        profile.has_tail_pointers(),
+                    ),
                     again.schema_version,
                 );
                 discarded_work = earlier;
@@ -1866,12 +1913,17 @@ fn native_forked(
                 ir = again;
                 float_hidden = retry_hidden;
                 pair_plan = retry_plan;
+                sites = retry_sites;
                 built = Ok(retried);
             }
         }
     }
+    // Release oversized SSA construction buffers before simplification runs so
+    // giant functions do not overlap SSA and simplify scratch in peak RSS.
+    scratch.ssa.reset_capped();
     match built {
         Ok(build) => {
+            let mut build_stats = build.stats;
             let mut function = build.function;
             if calls_pass {
                 if only_assumed_calls_are_inexact(&ir, side.as_ref()) {
@@ -1897,21 +1949,24 @@ fn native_forked(
             // Cancellation is checked at each stage boundary below: a
             // cancelled run skips the stages left and returns the flat
             // listing, which its caller discards.
-            let mut cancelled = super::cancel::requested();
-            let simplify = (profile.passes.contains(PassSet::SIMPLIFY) && !cancelled).then(|| {
-                let options = simplify::Options {
-                    work_budget: options
-                        .work_budget
-                        .saturating_sub(discarded_work.saturating_add(build.stats.work)),
+            let run_simplify = |ir: &FunctionIr,
+                                function: &mut hir::Function,
+                                work_budget: u64,
+                                scratch: &mut super::scratch::DecompileScratch|
+             -> simplify::Stats {
+                let simplify_options = simplify::Options {
+                    work_budget,
                     constants: true,
                     conditions: profile.passes.contains(PassSet::CONDITIONS),
                     aarch64_signed_add: profile.passes.contains(PassSet::AARCH64_SIGNED_ADD),
                     mba_add: profile.has_mba_add(),
+                    unread_unknown_bits: profile.has_unread_unknown_bits(),
                     mba_carry_add: profile.has_mba_carry_add(),
                     arm_predicated_selects: profile.has_arm_predicated_selects(),
                     arm_subtract_zero_selects: profile.has_arm_subtract_zero_selects(),
                 };
-                let mut stats = simplify::run(&mut function, &options);
+                let mut stats =
+                    simplify::run_with_scratch(function, &simplify_options, &mut scratch.simplify);
                 // The use-types layer also folds the loads of constant data
                 // and Darwin's stack canary, which the image's own tables
                 // decide (`LiteralSource`). Both fold here, where every
@@ -1924,67 +1979,313 @@ fn native_forked(
                     .filter(|_| profile.has_use_types());
                 let (folded, canary) = match layer {
                     Some(source) if stats.limit.is_none() => (
-                        super::sccp::fold_read_only(&mut function, &|address, bits| {
+                        super::sccp::fold_read_only(function, &|address, bits| {
                             source.read_only_value(address, bits)
                         }),
-                        super::condense_canary::run_darwin(&mut function, source),
+                        super::condense_canary::run_darwin(function, source),
                     ),
                     _ => (0, false),
                 };
                 stats.constants += folded;
                 let rounds = stats.rounds;
-                let stats = super::pac::run_and_simplify(&mut function, &ir, &options, stats);
+                let stats = super::pac::run_and_simplify(function, ir, &simplify_options, stats);
                 let pending = (folded > 0 || canary) && stats.rounds == rounds;
                 super::condense_canary::run_and_simplify(
-                    &mut function,
-                    &options,
+                    function,
+                    &simplify_options,
                     stats,
                     pending,
                     profile.has_float_slices(),
                 )
-            });
+            };
+            let mut cancelled = super::cancel::requested();
+            let mut simplify =
+                (profile.passes.contains(PassSet::SIMPLIFY) && !cancelled).then(|| {
+                    run_simplify(
+                        &ir,
+                        &mut function,
+                        options
+                            .work_budget
+                            .saturating_sub(discarded_work.saturating_add(build_stats.work)),
+                        scratch,
+                    )
+                });
+            // The static-jump-targets layer: a fixed row of a recovered table
+            // is its value, and a jump that then has one known target goes
+            // there; each change is simplified like the rest of the function.
+            if profile.has_static_jump_targets()
+                && let Some(stats) = simplify.as_mut()
+                && stats.limit.is_none()
+                && let Some(side) = side.as_ref()
+                && super::table_rows::fold_table_rows(&mut function, &side.jump_tables) > 0
+            {
+                let spent = discarded_work
+                    .saturating_add(build_stats.work)
+                    .saturating_add(stats.work);
+                let again = run_simplify(
+                    &ir,
+                    &mut function,
+                    options.work_budget.saturating_sub(spent),
+                    scratch,
+                );
+                stats.absorb(again);
+                if stats.limit.is_none()
+                    && super::table_rows::resolve_constant_jumps(&mut function) > 0
+                {
+                    let spent = discarded_work
+                        .saturating_add(build_stats.work)
+                        .saturating_add(stats.work);
+                    let again = run_simplify(
+                        &ir,
+                        &mut function,
+                        options.work_budget.saturating_sub(spent),
+                        scratch,
+                    );
+                    stats.absorb(again);
+                }
+            }
             let mut fallback = None;
             let mut emitted = None;
             let mut provenance = None;
             let mut mixed_parameters = false;
             cancelled = cancelled || super::cancel::requested();
             let decompilation = if profile.passes.contains(PassSet::EMIT) && !cancelled {
-                if profile.has_terminal_noreturn_abi()
-                    && let Some(side) = side.as_ref()
-                {
-                    discharge_terminal_noreturn_abi(&mut function, side);
-                }
-                calls::keep_checked_results(&mut function);
-                // The floats-and-saves layer: a `pop rax` that drops an
-                // alignment push before a return leaves no result there.
-                if profile.has_floats_and_saves()
-                    && let Some(convention) = calls::function_convention(&ir, side.as_ref())
-                {
-                    super::float_calls::restore_popped_returns(&ir, &mut function, convention);
-                }
-                // The arena still has the room construction and rewriting
-                // needed; most of those values are gone, and nothing from
-                // here on adds one.
-                function.values.shrink_to_fit();
-                let table = calls::recover_with_objc_arc(
-                    &function,
-                    callees,
-                    &objc_arc_calls,
-                    profile.has_explicit_call_arguments(),
-                    profile.has_objc_arc_contracts(),
-                    profile.carries_registers_through_loads(),
-                    profile.dispatches_guard_targets(),
-                    side.as_ref()
-                        .filter(|_| profile.has_use_types())
-                        .map(|side| side.format.as_str()),
-                    profile.has_valid_c(),
-                    profile.has_call_boundaries(),
-                    profile.has_floats_and_saves(),
-                    profile.has_stack_store_coverage(),
-                    profile.has_x64_call_evidence(),
+                let recover =
+                    |ir: &FunctionIr, function: &hir::Function, side: Option<&GraphSideInfo>| {
+                        calls::recover_with_objc_arc(
+                            function,
+                            callees,
+                            &objc_arc_calls,
+                            profile.has_explicit_call_arguments(),
+                            profile.has_objc_arc_contracts(),
+                            profile.carries_registers_through_loads(),
+                            profile.dispatches_guard_targets(),
+                            profile.has_callee_arity(),
+                            profile.has_extended_abi_arity(),
+                            calls::ShownArity::of(profile),
+                            side.filter(|_| profile.has_use_types())
+                                .map(|side| side.format.as_str()),
+                            profile.has_valid_c(),
+                            (profile.has_native_aot_signatures() || profile.has_go_bounds())
+                                .then_some(ir),
+                            Some(profile),
+                            profile.has_call_boundaries(),
+                            profile.has_floats_and_saves(),
+                            profile.has_stack_store_coverage(),
+                            profile.has_x64_call_evidence(),
+                        )
+                    };
+                let finish_recovery = |ir: &FunctionIr,
+                                       function: &mut hir::Function,
+                                       side: Option<&GraphSideInfo>,
+                                       simplify: &mut Option<simplify::Stats>,
+                                       discarded_work: u64,
+                                       build_work: u64|
+                 -> calls::CallTable {
+                    if profile.has_terminal_noreturn_abi()
+                        && let Some(side) = side
+                    {
+                        discharge_terminal_noreturn_abi(function, side);
+                    }
+                    calls::keep_checked_results(function);
+                    if profile.has_floats_and_saves()
+                        && let Some(convention) = calls::function_convention(ir, side)
+                    {
+                        super::float_calls::restore_popped_returns(ir, function, convention);
+                    }
+                    // The arena still has the room construction and rewriting
+                    // needed; most of those values are gone, and nothing from
+                    // here on adds one.
+                    function.values.shrink_to_fit();
+                    let mut table = recover(ir, function, side);
+                    // The unread-unknown-bits layer: an unknown that only the
+                    // part a narrow write kept and call arguments read, and
+                    // that no reader the text shows demands, leaves the text;
+                    // the function is then simplified, and its calls recovered,
+                    // again. It stands only if every call shows what it showed.
+                    if profile.has_unread_unknown_bits()
+                        && let Some(stats) = simplify.as_mut()
+                        && stats.limit.is_none()
+                    {
+                        let zeroed = super::condense_demand::unread_by_shown(function, &table);
+                        if !zeroed.is_empty() {
+                            // Cloned only on the few functions with a candidate
+                            // unknown so we can roll back if call recovery changes.
+                            let before = function.clone();
+                            super::condense_demand::zero(function, &zeroed);
+                            let spent = discarded_work
+                                .saturating_add(build_work)
+                                .saturating_add(stats.work);
+                            let again = simplify::run(
+                                function,
+                                &simplify::Options {
+                                    work_budget: options.work_budget.saturating_sub(spent),
+                                    constants: true,
+                                    conditions: profile.passes.contains(PassSet::CONDITIONS),
+                                    aarch64_signed_add: profile
+                                        .passes
+                                        .contains(PassSet::AARCH64_SIGNED_ADD),
+                                    mba_add: profile.has_mba_add(),
+                                    unread_unknown_bits: true,
+                                    arm_predicated_selects: profile.has_arm_predicated_selects(),
+                                    arm_subtract_zero_selects: profile
+                                        .has_arm_subtract_zero_selects(),
+                                    mba_carry_add: profile.has_mba_carry_add(),
+                                },
+                            );
+                            let recovered = recover(ir, function, side);
+                            if again.limit.is_none()
+                                && super::condense_demand::same_calls(&table, &recovered)
+                            {
+                                stats.absorb(again);
+                                table = recovered;
+                            } else {
+                                *function = before;
+                            }
+                        }
+                    }
+                    // The floating-point values the recovered calls and
+                    // returns show are no longer missing from the text.
+
+                    table
+                };
+                let mut table = finish_recovery(
+                    &ir,
+                    &mut function,
+                    side.as_ref(),
+                    &mut simplify,
+                    discarded_work,
+                    build_stats.work,
                 );
-                // The floating-point values the recovered calls and
-                // returns show are no longer missing from the text.
+                // Demand-driven callee-preserved register resolution (profile
+                // bit 88): only functions with a shown-live call-clobbered
+                // unknown, vector/extra call result, or undischarged float
+                // issue query `callee_preserved` and rebuild SSA.
+                if profile.has_callee_preserved_regs()
+                    && calls_pass
+                    && let Some(abi) = side.as_ref().and_then(|s| {
+                        let convention = calls::function_convention(&ir, Some(s))?;
+                        let abi = crate::callee_effects::PreservedAbi::for_image(
+                            &s.format,
+                            &s.architecture,
+                            convention,
+                        )?;
+                        // Bit 58 proves from the callee's entry block
+                        // (`PreservedAbi::entry_proved`), under answers of its
+                        // own; bit 88 keeps its answers and its text.
+                        Some(if profile.has_strict_callee_proofs() {
+                            abi.strict()
+                        } else if profile.has_callee_saved_table_bases() {
+                            abi.entry_proved()
+                        } else {
+                            abi
+                        })
+                    })
+                {
+                    const MAX_PRESERVED_ROUNDS: usize = 8;
+                    let mut local_cache: Vec<(u64, u64, u64)> = Vec::new();
+                    let mut rollback: Vec<(usize, usize, usize)> = Vec::new();
+                    for _ in 0..MAX_PRESERVED_ROUNDS {
+                        let needed = crate::callee_effects::collect_needed_preserved_calls(
+                            &function, &table, abi,
+                        );
+                        if needed.is_empty() {
+                            break;
+                        }
+                        let added = crate::callee_effects::apply_proved_needed_calls(
+                            &mut ir,
+                            abi,
+                            &needed,
+                            &mut local_cache,
+                            &mut rollback,
+                            |target, wanted| callees.callee_preserved(target, abi, wanted),
+                        );
+                        if added == 0 {
+                            break;
+                        }
+                        let spent = discarded_work
+                            .saturating_add(build_stats.work)
+                            .saturating_add(simplify.as_ref().map_or(0, |s| s.work));
+                        if spent >= options.work_budget {
+                            crate::callee_effects::rollback_proved_calls(&mut ir, &rollback);
+                            break;
+                        }
+                        let retry_options = BuildOptions {
+                            work_budget: options.work_budget.saturating_sub(spent),
+                            ..options.clone()
+                        };
+                        let retry_sites = &sites;
+                        let retried = ssa_build::build_with_float_sites_scratch(
+                            &ir,
+                            &retry_options,
+                            &objc_arc_calls,
+                            &stack_checks,
+                            keeps_stack_check_x12,
+                            side.as_ref()
+                                .map_or(&[][..], |s| &s.callee_overwrites_preserved),
+                            retry_sites,
+                            go_spills,
+                            go_bounds,
+                            &mut scratch.ssa,
+                        );
+                        scratch.ssa.reset_capped();
+                        let Ok(retried) = retried else {
+                            crate::callee_effects::rollback_proved_calls(&mut ir, &rollback);
+                            break;
+                        };
+                        discarded_work = spent;
+                        build_stats = retried.stats;
+
+                        function = retried.function;
+                        call_shapes(
+                            &mut function,
+                            side.as_ref(),
+                            callees,
+                            &objc_arc_calls,
+                            profile.has_objc_arc_contracts(),
+                            profile.has_use_types(),
+                            (
+                                profile.has_indirect_tail_targets(),
+                                profile.has_static_jump_targets(),
+                                profile.has_tail_pointers(),
+                            ),
+                            ir.schema_version,
+                        );
+                        if only_assumed_calls_are_inexact(&ir, side.as_ref()) {
+                            function
+                                .issues
+                                .retain(|issue| issue.kind != IssueKind::SourcePartial);
+                        }
+                        if float_convention.is_some() {
+                            super::xmm_results::report_from(&float_hidden, &mut function);
+                        }
+                        if let Some(plan) = &pair_plan {
+                            super::pair_results::settle(&mut function, plan);
+                        }
+                        cancelled = cancelled || super::cancel::requested();
+                        if cancelled {
+                            break;
+                        }
+                        simplify = profile.passes.contains(PassSet::SIMPLIFY).then(|| {
+                            run_simplify(
+                                &ir,
+                                &mut function,
+                                options.work_budget.saturating_sub(
+                                    discarded_work.saturating_add(build_stats.work),
+                                ),
+                                scratch,
+                            )
+                        });
+                        table = finish_recovery(
+                            &ir,
+                            &mut function,
+                            side.as_ref(),
+                            &mut simplify,
+                            discarded_work,
+                            build_stats.work,
+                        );
+                    }
+                }
                 let float_kept = if profile.renders_float_returns()
                     && let Some(convention) = float_convention
                 {
@@ -2001,7 +2302,7 @@ fn native_forked(
                 };
                 let float_kept = float_kept.as_deref();
                 let spent = discarded_work
-                    .saturating_add(build.stats.work)
+                    .saturating_add(build_stats.work)
                     .saturating_add(simplify.as_ref().map_or(0, |stats| stats.work));
                 let text = match fork.as_deref_mut() {
                     // A read of the signature alone (`read_signature`): the
@@ -2021,6 +2322,7 @@ fn native_forked(
                             spent,
                             options.work_budget,
                             Purpose::Signature,
+                            &mut scratch.emit,
                         );
                         fork.answer = Some(fork.signature(&text, &function));
                         text
@@ -2046,6 +2348,7 @@ fn native_forked(
                                 spent,
                                 options.work_budget,
                                 Purpose::Signature,
+                                &mut scratch.emit,
                             );
                             fork.answer = Some(fork.signature(&text, &shadow));
                         }
@@ -2063,6 +2366,7 @@ fn native_forked(
                             spent,
                             options.work_budget,
                             Purpose::Output,
+                            &mut scratch.emit,
                         )
                     }
                 };
@@ -2108,7 +2412,7 @@ fn native_forked(
                 decompilation,
                 side,
                 fallback,
-                stats: Some(build.stats),
+                stats: Some(build_stats),
                 simplify,
                 emitted,
                 provenance,
@@ -2285,6 +2589,7 @@ fn typed_text(
     spent: u64,
     work_budget: u64,
     purpose: Purpose,
+    scratch: &mut emit_text::EmitScratch,
 ) -> TypedText {
     let with_provenance = purpose == Purpose::Output;
     let mut fallback = None;
@@ -2310,10 +2615,43 @@ fn typed_text(
     let callee_types = profile
         .has_callee_types()
         .then(|| profile::without_callee_types(profile));
-    // The readable-declarations layer: a `void` callee's
-    // leftover register that only reaches returns is no result.
+    let convention = calls::function_convention(ir, side);
+    // Keep a declaration local to the definition. A body signature can
+    // also be queried through a tail transfer to a shared throwing stub.
+    if purpose == Purpose::Output
+        && profile.has_managed_abi()
+        && convention == Some(crate::ir::CallConvention::SysvAmd64)
+    {
+        table.managed = callees.native_aot_signature(function.entry);
+    }
+    let managed_void = table
+        .managed
+        .is_some_and(|sig| sig.result() == calls::managed::Class::Void);
+    // Filter only the observations at a return. Keep the lifted writes,
+    // preserved registers and memory effects. Never synthesize a value.
+    if let Some(signature) = table.managed {
+        use hir::{RetLoc, Terminator};
+        let integer = signature.result() == calls::managed::Class::Integer;
+        let mut changed = false;
+        for block in &mut function.blocks {
+            if let Terminator::Return { values, .. } = &mut block.term {
+                let prior = values.len();
+                values.retain(|(loc, _)| match loc {
+                    RetLoc::Integer(_) => integer,
+                    RetLoc::Vector(_) => !integer && !managed_void,
+                    RetLoc::Second(_) => false,
+                    _ => true,
+                });
+                changed |= values.len() != prior;
+            }
+        }
+        if changed {
+            function.recount();
+        }
+    }
+    // A void callee's leftover register is no result.
     let forgotten = match side {
-        Some(side) if profile.has_readable_declarations() => {
+        Some(side) if profile.has_readable_declarations() && table.managed.is_none() => {
             let results = super::library_types::void_call_results(
                 function,
                 &table,
@@ -2328,32 +2666,112 @@ fn typed_text(
     };
     // The return-types layer: a result every caller in the
     // image ignores is no result.
-    let unread = (profile.has_return_types() && profile.has_library_types())
-        .then(|| {
-            super::return_uses::forget_unread_result(
-                ir,
-                function,
-                callees,
-                profile.has_source_structure(),
-                profile.has_call_boundaries(),
-            )
-        })
-        .flatten();
+    let unread =
+        (table.managed.is_none() && profile.has_return_types() && profile.has_library_types())
+            .then(|| {
+                super::return_uses::forget_unread_result(
+                    ir,
+                    function,
+                    callees,
+                    profile.has_source_structure(),
+                    profile.has_call_boundaries(),
+                )
+            })
+            .flatten();
     // A return those layers left no value names no second
     // register either.
     if let Some(plan) = pair_plan {
         super::pair_results::unsettle(function, plan);
     }
-    let convention = calls::function_convention(ir, side);
-    let mut summary = summary::summarize(
+    use crate::go_pclntab::GoFrame;
+    use crate::ir::CallConvention::{GoInternalAmd64, SysvAmd64};
+    let flat_groups = || {
+        if profile.has_frame_bounds() {
+            callees.go_bounded_groups(function.entry)
+        } else {
+            callees.go_flat_groups(function.entry)
+        }
+    };
+    let proven_frame = || {
+        if profile.has_frame_bounds() {
+            callees.go_bounded_frame(function.entry)
+        } else {
+            callees.go_frame_with_provenance(function.entry)
+        }
+    };
+    // A restart is not an ordinary call. In a leaf the image default
+    // can therefore be the only convention available from calls.
+    let leaf_groups = if profile.has_frame_provenance()
+        && convention == Some(SysvAmd64)
+        && let Some(groups) = flat_groups()
+        && (matches!(proven_frame(),
+            Some(GoFrame::Spills(n)) if usize::from(n) == groups.words())
+            || callees.go_spilled_inputs(function.entry).map(usize::from) == Some(groups.words()))
+    {
+        Some(groups)
+    } else {
+        None
+    };
+    let mut summary = summary::summarize_with_go_floats(
         function,
         &table,
         convention,
         profile.renders_float_parameters() || side.is_some_and(|side| side.arm32_vfp_arguments),
+        profile.has_extended_abi_arity(),
         profile.has_use_types(),
+        leaf_groups.map(|g| g.words()),
         profile.has_call_boundaries(),
     );
-    if unread.is_some() {
+    let frame = if profile.has_go_frames() && convention == Some(GoInternalAmd64) {
+        if profile.has_frame_provenance() {
+            proven_frame()
+        } else if profile.has_flat_traces() {
+            callees.go_frame_with_flat_traces(function.entry)
+        } else if profile.has_aligned_restarts() {
+            callees.go_frame_with_aligned_restart(function.entry)
+        } else if profile.has_padded_spills() {
+            callees.go_frame_with_padding(function.entry)
+        } else {
+            callees.go_frame(function.entry)
+        }
+    } else {
+        None
+    };
+    if let Some(groups) = leaf_groups
+        && summary.convention == Some(GoInternalAmd64)
+    {
+        table.go_input_groups = Some(groups);
+    } else if let Some(GoFrame::Stack(bytes)) = frame
+        && unread.is_none()
+        && forgotten.is_empty()
+        && let Some(access) =
+            summary::go_stack_pair(function, &mut summary, bytes, callees, &table, profile)
+    {
+        table.go_stack_pair = Some((access, bytes));
+    } else if profile.has_input_proofs()
+        && let Some(abi @ crate::ir::CallConvention::GoInternalAmd64) = convention
+        && let Some(groups) = (if profile.has_flat_traces() {
+            flat_groups()
+        } else {
+            callees.go_input_groups(function.entry)
+        })
+        && groups.words() == summary.params.len()
+        && summary
+            .params
+            .iter()
+            .map(|p| p.name.as_str())
+            .eq(calls::argument_registers(abi)[..groups.words()]
+                .iter()
+                .copied())
+        && (side.is_some_and(|s| s.go_forwarder)
+            || matches!(frame, Some(GoFrame::Spills(n)) if usize::from(n) == groups.words())
+            || callees.go_spilled_inputs(function.entry).map(usize::from) == Some(groups.words()))
+    {
+        // The slow path or the proved forwarder pins the physical
+        // registers. Only the independent trace record groups them.
+        table.go_input_groups = Some(groups);
+    }
+    if managed_void || unread.is_some() {
         // Its tail calls hand on no result either.
         summary.returns = summary::Returns::Nothing;
     }
@@ -2389,7 +2807,7 @@ fn typed_text(
     // The two register classes the body reads, with no order
     // between them: the signature lists a parameter order the
     // body does not establish.
-    mixed_parameters = summary.mixed_parameter_classes();
+    mixed_parameters = table.managed.is_none() && summary.mixed_parameter_classes();
     // Row 83: an entry value or a call's result the function
     // never touched stays reported only where evidence says it
     // is a floating-point value of the function's.
@@ -2409,8 +2827,7 @@ fn typed_text(
             kept,
             float_parameter,
             callees,
-            profile.has_explicit_call_arguments(),
-            profile.has_call_boundaries(),
+            profile,
         );
     }
     let budget = Budget::new(work_budget.saturating_sub(spent));
@@ -2460,7 +2877,7 @@ fn typed_text(
             mixed_parameters,
         };
     }
-    let decompilation = match emit_text::emit_typed(
+    let decompilation = match emit_text::emit_typed_scratch(
         ir,
         function,
         &table,
@@ -2469,6 +2886,7 @@ fn typed_text(
         jump_tables,
         budget,
         types.as_ref(),
+        scratch,
     ) {
         Ok(result) => {
             let mut decompilation = result.decompilation;
@@ -2494,7 +2912,11 @@ fn typed_text(
                 DecompilationStatus::Unsupported => Status::Unsupported,
                 DecompilationStatus::Failed => Status::Failed,
             };
-            let assumed = confidence(&table, &result.stats, result.tree.hidden_saves.len());
+            let mut assumed = confidence(&table, &result.stats, result.tree.hidden_saves.len());
+            assumed.import_abi_table_bases = result.stats.import_abi_table_bases;
+            if assumed.import_abi_table_bases != 0 {
+                assumed.min = Confidence::Low;
+            }
             decompilation.confidence = Some(assumed.clone());
             provenance = with_provenance.then(|| {
                 Box::new(provenance::build(

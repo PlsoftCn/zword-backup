@@ -43,10 +43,19 @@ mod x86_core;
 mod x86_eval;
 #[path = "x86_integer_bits.rs"]
 mod x86_integer_bits;
+#[path = "x86_intrinsic.rs"]
+pub(crate) mod x86_intrinsic;
 #[path = "x86_simd.rs"]
 mod x86_simd;
 #[path = "x86_simd_shuffle.rs"]
 mod x86_simd_shuffle;
+#[path = "x86_simd_vector.rs"]
+mod x86_simd_vector;
+#[path = "x86_x87.rs"]
+mod x86_x87;
+pub use x86_intrinsic::{
+    X86FloatArith, X86ImmediateShuffle, X86IntrinsicOp, X86LaneOp, X86Shift, X87ArithOp,
+};
 
 pub(crate) const LEGACY_IR_SCHEMA_VERSION: u32 = 7;
 pub(crate) const PREVIOUS_IR_SCHEMA_VERSION: u32 = 8;
@@ -118,10 +127,32 @@ pub(crate) const X86_PACKED_CONVERT_IR_SCHEMA_VERSION: u32 = 48;
 /// (`aarch64_pe_gaps_ir`), semantic row 80 and sweep profile v121. The
 /// number leaves 49 to 59 to schemas of other landings.
 pub(crate) const AARCH64_PE_GAPS_IR_SCHEMA_VERSION: u32 = 60;
+/// A64 `MRS`/`MSR` on `FPCR`/`FPSR`/`NZCV` and conservative `yaxpeax-arm`
+/// `Effect::BoundedOpaque` for unmodeled pure register/FP/AdvSIMD compute
+/// instructions (semantic row 87 and sweep profile v142).
+pub(crate) const AARCH64_BOUNDED_OPAQUE_IR_SCHEMA_VERSION: u32 = 62;
 /// 32-bit x86 Windows calls (PE i386 graphs): indirect calls, and calls
 /// modeled under `__cdecl`, `__stdcall`, `__fastcall` or `__thiscall` from
 /// the evidence `crate::x86_32_abi` reads (`CallConvention::I386`).
 pub(crate) const I386_ABI_IR_SCHEMA_VERSION: u32 = 49;
+/// x86-64 SSE, SSSE3, SSE4, AVX, AVX2 and FMA3 vector operations lifted as
+/// named Intel intrinsics (`x86_intrinsic`, `x86_simd_vector`), plus 256-bit
+/// YMM upper halves (`ymmh0` to `ymmh15`) and PTEST/VPTEST (`FlagRule::X86VectorTest`).
+pub(crate) const X86_SIMD_IR_SCHEMA_VERSION: u32 = 50;
+/// x86-64 AVX-512 EVEX integer families (masked/zero-masked `vmovdqu*`/`vmovdqa*`,
+/// `vpminsd/q`, `vpmaxsd/q`, `vpshufd`, `vpblendmb/w/d/q`, `vpmovsxdq/zxdq`, and
+/// broadcast/masked integer ops) plus basic x87 FPU lifting (`x86_x87`).
+pub(crate) const X86_AVX512_X87_IR_SCHEMA_VERSION: u32 = 51;
+
+/// The architecture-specific additions in schemas 60 and 61 do not
+/// include either x86 extension. Keep their archived lifts independent.
+pub(crate) const fn has_x86_simd(schema: u32) -> bool {
+    matches!(
+        schema,
+        X86_SIMD_IR_SCHEMA_VERSION | X86_AVX512_X87_IR_SCHEMA_VERSION
+    )
+}
+
 /// ARM32 register calls (`BLX Rm`), register branches other than returns
 /// (`BX Rm`), Thumb table branches (`TBB`, `TBH`), loads of PC from a jump
 /// table (`LDR PC, [Rn, Rm, LSL #n]`, `LDR PC, [Rn, #imm]`) and 16-bit
@@ -191,9 +222,31 @@ pub(crate) const fn supports_schema(version: u32) -> bool {
             | AARCH64_SYSTEM_IR_SCHEMA_VERSION
             | X86_PACKED_CONVERT_IR_SCHEMA_VERSION
             | I386_ABI_IR_SCHEMA_VERSION
+            | X86_SIMD_IR_SCHEMA_VERSION
+            | X86_AVX512_X87_IR_SCHEMA_VERSION
             | AARCH64_PE_GAPS_IR_SCHEMA_VERSION
+            | AARCH64_BOUNDED_OPAQUE_IR_SCHEMA_VERSION
             | ARM32_INDIRECT_IR_SCHEMA_VERSION
     )
+}
+
+/// Whether schema 62 lifts or bounds an A64 instruction of this graph that
+/// `earlier_schema` leaves opaque.
+pub(crate) fn graph_has_aarch64_bounded_opaque(graph: &FunctionGraph, earlier_schema: u32) -> bool {
+    crate::aarch64::is_aarch64(&graph.architecture)
+        && earlier_schema < AARCH64_BOUNDED_OPAQUE_IR_SCHEMA_VERSION
+        && graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .any(|record| {
+                aarch64_system_word(record).is_some_and(aarch64_ir::is_bounded_opaque_candidate)
+                    && lift_aarch64_record(graph, record, earlier_schema).status
+                        == LiftStatus::Opaque
+                    && lift_aarch64_record(graph, record, AARCH64_BOUNDED_OPAQUE_IR_SCHEMA_VERSION)
+                        .status
+                        != LiftStatus::Opaque
+            })
 }
 
 /// Whether schema 60 lifts an A64 instruction of this graph that
@@ -335,10 +388,11 @@ fn lift_aarch64_record_with_layers(
     }
     // Profile bit 69 likewise, after all four: every earlier lift leaves
     // FCCMP and FCCMPE opaque.
-    if conditional_compares
+    if (conditional_compares
+        || (schema_version >= AARCH64_PE_GAPS_IR_SCHEMA_VERSION && graph.format != "macho"))
         && schema_version >= AARCH64_SCALAR_FP_IR_SCHEMA_VERSION
         && lifted.status == LiftStatus::Opaque
-        && let Some(word) = conditional_compare_word(graph, record)
+        && let Some(word) = aarch64_system_word(record)
         && let Some((status, effects)) = aarch64_ir::lift_conditional_compare(word)
     {
         lifted.status = status;
@@ -351,6 +405,17 @@ fn lift_aarch64_record_with_layers(
         && lifted.status == LiftStatus::Opaque
         && let Some(word) = simd_conversion_word(graph, record)
         && let Some((status, effects)) = aarch64_ir::lift_simd_conversion(word)
+    {
+        lifted.status = status;
+        lifted.effects = effects;
+    }
+    // Schema 61: `MRS`/`MSR` on `FPCR`/`FPSR`/`NZCV` and conservative
+    // `BoundedOpaque` for pure register/FP/AdvSIMD compute words.
+    if schema_version >= AARCH64_BOUNDED_OPAQUE_IR_SCHEMA_VERSION
+        && lifted.status == LiftStatus::Opaque
+        && let Some(word) = aarch64_system_word(record)
+        && let Some((status, effects)) = aarch64_system_ir::lift_fp_status_or_nzcv(word)
+            .or_else(|| aarch64_ir::lift_bounded_opaque(word))
     {
         lifted.status = status;
         lifted.effects = effects;
@@ -894,10 +959,13 @@ pub(crate) fn register_root_bits(root: &str) -> u8 {
     {
         return 1;
     }
-    if crate::avr_ir::is_word_root(root) {
+    if crate::avr_ir::is_word_root(root) || root == "x87_cw" {
         return 16;
     }
     if root.starts_with("xmm")
+        || root.starts_with("ymmh")
+        || root.starts_with("zmm2_")
+        || root.starts_with("zmm3_")
         || root.starts_with("r5900_r")
         || aarch64_vector_index(root).is_some()
     {
@@ -1151,6 +1219,14 @@ pub enum Value {
         op: Aarch64IntrinsicOp,
         operands: Vec<Value>,
     },
+    /// An exact x86 SSE, SSSE3, SSE4, AVX, AVX2 or FMA3 operation of IR
+    /// schema 50 that has no first-class value (see `x86_intrinsic`). Each
+    /// operand is reduced to the width `op.operand_bits()` names, and the
+    /// result has `op.result_bits()` bits.
+    X86Intrinsic {
+        op: X86IntrinsicOp,
+        operands: Vec<Value>,
+    },
     /// Evaluate both inputs in the pre-instruction state, then return the
     /// chosen input. In particular, a CMOV's memory input is loaded even
     /// when its condition is false.
@@ -1381,6 +1457,10 @@ pub enum FlagRule {
     /// SAHF: the 8-bit left operand is AH (right is zero). SF, ZF, AF, PF
     /// and CF load from its bits 7, 6, 4, 2 and 0. OF is preserved.
     X86StoreAh,
+    /// PTEST, VPTEST, VTESTPS and VTESTPD: ZF is set when the 128-bit left
+    /// operand is zero, CF is set when the 128-bit right operand is zero,
+    /// and AF, OF, PF and SF are cleared.
+    X86VectorTest,
     /// A 32-bit ARM32 shift of the left operand by the right operand, as
     /// `op` (`ShiftLeft`, `ShiftRight` or `ShiftArithmeticRight`) gives
     /// it: N and Z from the result, V preserved, and C the last bit shifted
@@ -1967,16 +2047,19 @@ impl CallConvention {
                     | "mips_r29"
                     | "mips_r30"
             ),
-            // Go code never writes MXCSR; the runtime keeps the default.
-            Self::GoInternalAmd64 => matches!(root, "rsp" | "rbp" | "r14" | "mxcsr"),
+            // Go code never writes MXCSR and keeps X15 as the fixed zero
+            // register (`ABIInternal`, amd64 architecture).
+            Self::GoInternalAmd64 => matches!(root, "rsp" | "rbp" | "r14" | "mxcsr" | "xmm15"),
             // Go code never writes FPCR; the runtime keeps the default.
             Self::GoInternalArm64 => matches!(root, "sp" | "fpcr" | "x18" | "x28" | "x29"),
             Self::GoStackI386 => root == "esp",
             Self::GoUnresolved => false,
-            // `gogo` restores SP, BP, the closure context (DX) and g (R14).
-            // The floating-point control state is the thread's, which Go
-            // code never writes (also below).
-            Self::GoMorestackAmd64 => matches!(root, "rsp" | "rbp" | "rdx" | "r14" | "mxcsr"),
+            // `gogo` restores SP, BP, the closure context (DX), g (R14) and
+            // clears X15 back to zero. The floating-point control state is the
+            // thread's, which Go code never writes (also below).
+            Self::GoMorestackAmd64 => {
+                matches!(root, "rsp" | "rbp" | "rdx" | "r14" | "mxcsr" | "xmm15")
+            }
             // `gogo` restores SP, FP (R29), LR (R30, set from the R3 copy
             // the prologue made of it), the closure context (R26) and g
             // (R28). R18 is the platform register no Go code writes.
@@ -2000,6 +2083,8 @@ impl CallConvention {
                     | "r13"
                     | "r14"
                     | "r15"
+                    | "mxcsr"
+                    | "xmm15"
             ),
             Self::GoWriteBarrierArm64 => {
                 root == "sp"
@@ -2280,6 +2365,10 @@ pub enum X86SystemOp {
     /// RDTSC loads the time-stamp counter into EDX:EAX, clearing the upper
     /// half of both roots. It changes no flags or memory.
     Rdtsc,
+    /// XGETBV reads ECX (extended control register index) and writes the
+    /// 64-bit value into EDX:EAX, clearing the upper half of both roots.
+    /// It changes no flags or memory.
+    Xgetbv,
     /// HLT stops instruction execution until an interrupt. It is privileged
     /// and raises #GP outside ring 0.
     Halt,
@@ -2313,6 +2402,20 @@ pub enum X86SystemOp {
     /// documented convention, an assumption about the kernel (on FreeBSD
     /// RDX may also hold a second result).
     LinuxSystemCall,
+}
+
+impl X86SystemOp {
+    /// The registers this operation writes besides any its effect lists,
+    /// for the operations that write fixed registers: `cpuid` writes `rax`,
+    /// `rbx`, `rcx` and `rdx`; `rdtsc` and `xgetbv` write `rax` and `rdx`.
+    /// Every reader of the effect takes the list from here.
+    pub const fn register_writes(self) -> &'static [&'static str] {
+        match self {
+            Self::Cpuid => &["rax", "rbx", "rcx", "rdx"],
+            Self::Rdtsc | Self::Xgetbv => &["rax", "rdx"],
+            _ => &[],
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -2477,10 +2580,14 @@ impl Aarch64FloatOp {
         matches!(self, Self::Compare | Self::CompareSignaling)
     }
 
-    /// Whether the operation reads the pre-instruction NZCV (FCCMP's
-    /// condition).
     pub(crate) fn reads_nzcv(self) -> bool {
         matches!(self, Self::ConditionalCompare { .. })
+    }
+    pub(crate) fn writes_nzcv(self) -> bool {
+        matches!(
+            self,
+            Self::Compare | Self::CompareSignaling | Self::ConditionalCompare { .. }
+        )
     }
 
     pub(crate) fn updates_fpsr(self) -> bool {
@@ -2499,24 +2606,15 @@ pub enum Aarch64VectorFloatOp {
         upper: bool,
     },
     ConvertToSignedNearestEven,
-    /// SCVTF (vector, integer), from semantic profile bit 74: each lane's
-    /// signed integer converted by Arm's FixedToFP with no fraction bits,
-    /// rounded by FPCR.RMode (FPRoundingMode(FPCR)); zero gives +0.
     ConvertFromSigned,
-    /// UCVTF (vector, integer), bit 74: as `ConvertFromSigned` for an
-    /// unsigned lane.
     ConvertFromUnsigned,
-    /// FCVTZS (vector, integer), bit 74: each lane by Arm's FPToFixed
-    /// rounding toward zero, saturating to the signed lane range (SatQ);
-    /// a NaN gives 0. FPCR's other controls (flush to zero, FEAT_AFP's AH)
-    /// still apply to the input.
     ConvertToSignedTowardZero,
-    /// FCVTZU (vector, integer), bit 74: as `ConvertToSignedTowardZero`,
-    /// saturating to the unsigned lane range.
     ConvertToUnsignedTowardZero,
-    /// FABD (vector), bit 74: each lane is Arm's `FPAbs(FPSub(n, m,
-    /// FPCR), FPCR)`; with FEAT_AFP and FPCR.AH set a NaN difference keeps
-    /// its sign, otherwise the sign bit is cleared.
+    ConvertFixed {
+        signed: bool,
+        to_int: bool,
+        fractional_bits: u8,
+    },
     AbsoluteDifference,
 }
 
@@ -2530,12 +2628,43 @@ impl Aarch64VectorFloatOp {
             Self::NarrowConvert { upper: false } => "fcvtn",
             Self::NarrowConvert { upper: true } => "fcvtn2",
             Self::ConvertToSignedNearestEven => "fcvtns",
-            Self::ConvertFromSigned => "scvtf",
-            Self::ConvertFromUnsigned => "ucvtf",
-            Self::ConvertToSignedTowardZero => "fcvtzs",
-            Self::ConvertToUnsignedTowardZero => "fcvtzu",
+            Self::ConvertFromSigned
+            | Self::ConvertFixed {
+                signed: true,
+                to_int: false,
+                ..
+            } => "scvtf",
+            Self::ConvertFromUnsigned
+            | Self::ConvertFixed {
+                signed: false,
+                to_int: false,
+                ..
+            } => "ucvtf",
+            Self::ConvertToSignedTowardZero
+            | Self::ConvertFixed {
+                signed: true,
+                to_int: true,
+                ..
+            } => "fcvtzs",
+            Self::ConvertToUnsignedTowardZero
+            | Self::ConvertFixed {
+                signed: false,
+                to_int: true,
+                ..
+            } => "fcvtzu",
             Self::AbsoluteDifference => "fabd",
         }
+    }
+
+    pub(crate) fn allows_scalar_lane(self) -> bool {
+        matches!(
+            self,
+            Self::ConvertFromSigned
+                | Self::ConvertFromUnsigned
+                | Self::ConvertToSignedTowardZero
+                | Self::ConvertToUnsignedTowardZero
+                | Self::ConvertFixed { .. }
+        )
     }
 
     pub(crate) fn operand_count(self) -> usize {
@@ -3121,6 +3250,20 @@ pub enum Effect {
         destination: Location,
         source: Value,
         bits: u16,
+    },
+    /// CMPXCHG16B m128: compares RDX:RAX with the 16-byte memory operand.
+    /// When equal, sets ZF = 1 and stores RCX:RBX; otherwise clears ZF = 0
+    /// and loads m128 into RDX:RAX. Other arithmetic flags are unchanged.
+    X86CompareExchange16B {
+        address: EffectiveAddress,
+    },
+    /// SSE4.2 PCMPISTRI / VPCMPISTRI: implicit-length packed string compare
+    /// returning the element index (0..=16 or 0..=8) in RCX (zero-extended
+    /// from ECX) and updating CF, ZF, SF, OF, AF=0, PF=0.
+    X86PackedStringIndex {
+        left: Value,
+        right: Value,
+        immediate: u8,
     },
     /// JRCXZ, JECXZ, LOOP, LOOPE or LOOPNE. Without `decrement` the branch
     /// is taken when the pre-instruction counter is zero. With `decrement`
@@ -4925,6 +5068,130 @@ pub(crate) fn graph_has_x86_packed_convert(graph: &FunctionGraph) -> bool {
             })
 }
 
+/// Whether IR schema 50 lifts any SIMD, AVX, memory-shift-by-CL, `CMPXCHG16B`,
+/// `XGETBV`, or register-indexed memory bit-test instruction of this x86-64
+/// graph. Applies to every x86-64 format (PE, ELF, Mach-O).
+pub(crate) fn graph_has_x86_simd(graph: &FunctionGraph) -> bool {
+    graph.architecture == "x86_64"
+        && graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .any(|record| {
+                if record.flow != "next"
+                    || record.size < 2
+                    || record.bytes.as_slice().len() != record.size as usize
+                {
+                    return false;
+                }
+                let bytes = record.bytes.as_slice();
+                let length = bytes.len();
+                if length > 15 {
+                    return false;
+                }
+                let is_simd = x86_simd_vector::candidate(bytes);
+                let is_mem_shift_cl = bytes.iter().take(5).any(|&b| matches!(b, 0xd2 | 0xd3));
+                if !is_simd && !is_mem_shift_cl {
+                    return false;
+                }
+                let instruction =
+                    Decoder::with_ip(64, bytes, record.address, DecoderOptions::NONE).decode();
+                if instruction.is_invalid() || instruction.len() != length {
+                    return false;
+                }
+                if is_mem_shift_cl
+                    && instruction.op_count() == 2
+                    && instruction.op0_kind() == OpKind::Memory
+                    && instruction.op1_kind() == OpKind::Register
+                    && instruction.op1_register() == Register::CL
+                    && matches!(
+                        instruction.mnemonic(),
+                        Mnemonic::Shl | Mnemonic::Sal | Mnemonic::Shr | Mnemonic::Sar
+                    )
+                {
+                    return true;
+                }
+                if !is_simd {
+                    return false;
+                }
+                if (instruction.mnemonic() == Mnemonic::Cmpxchg16b
+                    && instruction.op_count() == 1
+                    && instruction.op0_kind() == OpKind::Memory)
+                    || instruction.mnemonic() == Mnemonic::Xgetbv
+                    || (matches!(
+                        instruction.mnemonic(),
+                        Mnemonic::Bt | Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc
+                    ) && instruction.op_count() == 2
+                        && instruction.op0_kind() == OpKind::Memory
+                        && instruction.op1_kind() == OpKind::Register)
+                {
+                    return true;
+                }
+                if graph.format == "pe"
+                    && vex_extract_candidate(record)
+                    && x86_simd::lift_vex_extract(&instruction).is_some()
+                {
+                    return false;
+                }
+                x86_simd_vector::lift(&instruction).is_some()
+            })
+}
+
+/// Whether IR schema 51 lifts any EVEX AVX-512 integer instruction or basic
+/// x87 FPU instruction of this x86-64 graph that schema 50 leaves unmodeled.
+pub(crate) fn graph_has_x86_avx512_or_x87(graph: &FunctionGraph) -> bool {
+    graph.architecture == "x86_64"
+        && graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .any(|record| {
+                if record.flow != "next"
+                    || record.size == 0
+                    || record.bytes.as_slice().len() != record.size as usize
+                {
+                    return false;
+                }
+                let bytes = record.bytes.as_slice();
+                let length = bytes.len();
+                if length > 15 {
+                    return false;
+                }
+                let mut lead = bytes;
+                for _ in 0..4 {
+                    if !matches!(
+                        lead.first(),
+                        Some(0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 | 0x67)
+                    ) {
+                        break;
+                    }
+                    lead = &lead[1..];
+                }
+                let is_evex = lead.len() >= 4 && lead[0] == 0x62;
+                let is_vex = lead.len() >= 4 && matches!(lead[0], 0xc4 | 0xc5);
+                let is_x87 = x86_x87::candidate(bytes);
+                if !is_evex && !is_vex && !is_x87 {
+                    return false;
+                }
+                let instruction =
+                    Decoder::with_ip(64, bytes, record.address, DecoderOptions::NONE).decode();
+                if instruction.is_invalid() || instruction.len() != length {
+                    return false;
+                }
+                if (is_evex || is_vex)
+                    && x86_simd_vector::lift(&instruction).is_none()
+                    && x86_simd_vector::lift_for_schema(
+                        &instruction,
+                        X86_AVX512_X87_IR_SCHEMA_VERSION,
+                    )
+                    .is_some()
+                {
+                    return true;
+                }
+                is_x87 && x86_x87::lift(&instruction).is_some()
+            })
+}
+
 /// Whether an instruction of this PE32+ x86-64 graph names XMM0 to XMM3 (or
 /// their YMM and ZMM forms) as its first operand, or writes XMM0 implicitly:
 /// the registers that carry a floating-point return value and the first
@@ -5196,7 +5463,7 @@ fn lift_sequential(instruction: &Instruction, schema_version: u32) -> (LiftStatu
         | Mnemonic::Tzcnt
             if schema_version >= WIDE_INTEGER_IR_SCHEMA_VERSION =>
         {
-            x86_integer_bits::lift(instruction)
+            x86_integer_bits::lift(instruction, has_x86_simd(schema_version))
                 .unwrap_or_else(|| unsupported("instruction semantics are not implemented"))
         }
         Mnemonic::Bswap | Mnemonic::Movbe if schema_version >= BITFIELD_IR_SCHEMA_VERSION => {
@@ -5252,13 +5519,21 @@ fn lift_sequential(instruction: &Instruction, schema_version: u32) -> (LiftStatu
         | Mnemonic::Cmovge
         | Mnemonic::Cmovle
         | Mnemonic::Cmovg => lift_cmov(instruction),
-        Mnemonic::Shl | Mnemonic::Sal | Mnemonic::Shlx => {
-            lift_shift(instruction, BinaryOp::X86ShiftLeft)
-        }
-        Mnemonic::Shr | Mnemonic::Shrx => lift_shift(instruction, BinaryOp::X86ShiftRight),
-        Mnemonic::Sar | Mnemonic::Sarx => {
-            lift_shift(instruction, BinaryOp::X86ShiftArithmeticRight)
-        }
+        Mnemonic::Shl | Mnemonic::Sal | Mnemonic::Shlx => lift_shift(
+            instruction,
+            BinaryOp::X86ShiftLeft,
+            has_x86_simd(schema_version),
+        ),
+        Mnemonic::Shr | Mnemonic::Shrx => lift_shift(
+            instruction,
+            BinaryOp::X86ShiftRight,
+            has_x86_simd(schema_version),
+        ),
+        Mnemonic::Sar | Mnemonic::Sarx => lift_shift(
+            instruction,
+            BinaryOp::X86ShiftArithmeticRight,
+            has_x86_simd(schema_version),
+        ),
         Mnemonic::Lea => lift_lea(instruction),
         Mnemonic::Add => lift_binary(instruction, BinaryOp::Add, true),
         Mnemonic::Sub => lift_binary(instruction, BinaryOp::Subtract, true),
@@ -5474,7 +5749,11 @@ fn lift_inc_dec(
     )
 }
 
-fn lift_shift(instruction: &Instruction, op: BinaryOp) -> (LiftStatus, Vec<Effect>) {
+fn lift_shift(
+    instruction: &Instruction,
+    op: BinaryOp,
+    allow_zero_mem_shift: bool,
+) -> (LiftStatus, Vec<Effect>) {
     let Some(destination) = operand_location(instruction, 0) else {
         return unsupported("shift destination is not modeled");
     };
@@ -5496,7 +5775,8 @@ fn lift_shift(instruction: &Instruction, op: BinaryOp) -> (LiftStatus, Vec<Effec
             Value::Constant { value, .. } if (value & count_mask) == 0 => None,
             _ => Some(FlagRule::X86Shift),
         };
-        if matches!(destination, Location::Memory { .. })
+        if !allow_zero_mem_shift
+            && matches!(destination, Location::Memory { .. })
             && !matches!(&count, Value::Constant { value, .. } if (value & count_mask) != 0)
         {
             return unsupported("a zero shift count may suppress a memory write");
@@ -7368,7 +7648,7 @@ mod tests {
         assert!(arm_barrier.preserves_register("sp"));
         let amd_barrier = CallConvention::GoWriteBarrierAmd64;
         for root in [
-            "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "r8", "r15",
+            "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "r8", "r15", "mxcsr", "xmm15",
         ] {
             assert!(amd_barrier.preserves_register(root), "{root}");
         }
@@ -7383,11 +7663,18 @@ mod tests {
             assert!(!arm_grow.preserves_register(root), "{root}");
         }
         let amd_grow = CallConvention::GoMorestackAmd64;
-        for root in ["rsp", "rbp", "rdx", "r14"] {
+        for root in ["rsp", "rbp", "rdx", "r14", "mxcsr", "xmm15"] {
             assert!(amd_grow.preserves_register(root), "{root}");
         }
-        for root in ["rax", "rbx", "rcx", "r11"] {
+        for root in ["rax", "rbx", "rcx", "r11", "xmm0"] {
             assert!(!amd_grow.preserves_register(root), "{root}");
+        }
+        let amd_go = CallConvention::GoInternalAmd64;
+        for root in ["rsp", "rbp", "r14", "mxcsr", "xmm15"] {
+            assert!(amd_go.preserves_register(root), "{root}");
+        }
+        for root in ["rax", "rbx", "rcx", "r12", "xmm0"] {
+            assert!(!amd_go.preserves_register(root), "{root}");
         }
     }
 

@@ -410,6 +410,7 @@ pub(super) fn infer(
             selector: register_name(index),
             guard_address: branch.ip(),
             alternate_guard_address: None,
+            extra_guard_addresses: Vec::new(),
             index_remap: None,
             selector_proof: Some(SelectorProof::RoundedUnsigned {
                 compare_address: compare.ip(),

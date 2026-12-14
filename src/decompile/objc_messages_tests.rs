@@ -465,7 +465,7 @@ fn profiles_without_the_annotation_keep_their_text() {
 
 #[test]
 fn the_annotation_twin_is_selected_for_mach_o_graphs_only() {
-    let current = profile::current();
+    let current = profile::upstream_profile();
     assert!(current.renders_objc_messages());
     assert!(!profile::before_objc_messages().renders_objc_messages());
     assert_eq!(

@@ -60,7 +60,6 @@ fn json_size(value: &Value) -> Result<usize> {
     Ok(size.0)
 }
 
-#[cfg(test)]
 pub(super) fn fit_offset_page(
     page: Value,
     rows_key: &str,
@@ -70,7 +69,6 @@ pub(super) fn fit_offset_page(
     fit_offset_page_or_one(page, rows_key, offset, budget, budget)
 }
 
-#[cfg(test)]
 pub(super) fn fit_offset_page_or_one(
     mut page: Value,
     rows_key: &str,

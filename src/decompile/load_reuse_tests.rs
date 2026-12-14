@@ -56,11 +56,15 @@ fn texts(format: &str, instructions: &[&[u8]]) -> (String, String) {
     let graph = block(format, instructions);
     let before = pipeline::run(
         &graph,
-        &pipeline::Context::for_profile(profile::before_loads_read_once()),
+        &pipeline::Context::for_profile(profile::with_var_storage(
+            profile::before_loads_read_once(),
+        )),
     );
     let after = pipeline::run(
         &graph,
-        &pipeline::Context::for_profile(profile::before_explicit_operands()),
+        &pipeline::Context::for_profile(profile::with_var_storage(
+            profile::before_explicit_operands(),
+        )),
     );
     assert!(after.profile.has_loads_read_once(), "{:?}", after.profile);
     assert!(
@@ -71,7 +75,9 @@ fn texts(format: &str, instructions: &[&[u8]]) -> (String, String) {
     // Today's profile also reads callee signatures from its analyzer's graphs,
     // which a function without callees does not ask.
     assert_eq!(
-        profile::without_loads_read_once(profile::without_current_signature_reads(after.profile)),
+        profile::without_loads_read_once(profile::without_strict_tables(
+            profile::without_argument_evidence(after.profile)
+        )),
         before.profile
     );
     assert_eq!(after.decompilation.status, before.decompilation.status);
@@ -125,7 +131,7 @@ fn a_load_written_out_to_a_temporary_is_not_read_again() {
         [
             "*(uint64_t*)rdx = 0;",
             "*rdx = r8->field_0;",
-            "uint32_t v1 = r8->field_4;",
+            "uint32_t v1 = r8->field_4; // eax",
             "rdx[1] = v1;",
             "return v1;",
         ],
@@ -166,7 +172,7 @@ fn a_load_with_one_reader_written_out_is_unchanged() {
     assert_eq!(before, after);
     assert_eq!(
         body(&after),
-        ["uint64_t v1 = r8[1];", "*rdx = rcx;", "return v1;"],
+        ["uint64_t v1 = r8[1]; // eax", "*rdx = rcx;", "return v1;"],
         "{after}"
     );
 }

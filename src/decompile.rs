@@ -60,9 +60,13 @@ mod emit_text_inferred_tests;
 #[cfg(test)]
 mod entry_spill_types_tests;
 pub mod eval;
+#[cfg(test)]
+mod field_types_tests;
 pub(crate) mod float_calls;
 #[cfg(test)]
 mod float_calls_tests;
+#[cfg(test)]
+mod float_results_tests;
 #[cfg(test)]
 mod frame_stack_tests;
 #[cfg(test)]
@@ -106,6 +110,7 @@ pub mod rules;
 #[cfg(test)]
 mod same_callee_answers_tests;
 pub mod sccp;
+pub(crate) mod scratch;
 #[cfg(test)]
 mod shared_void_exit_tests;
 pub mod simplify;
@@ -128,6 +133,8 @@ pub mod summary;
 pub mod switch;
 #[cfg(test)]
 mod system_float_values_tests;
+mod table_bases;
+mod table_rows;
 pub mod tailcall;
 pub mod tokens;
 pub mod unwind_parts;
@@ -923,6 +930,7 @@ fn render_instructions(
                         FlagRule::X86Bextr => "x86_bextr_flags",
                         FlagRule::X86Bzhi => "x86_bzhi_flags",
                         FlagRule::X86StoreAh => "x86_sahf_flags",
+                        FlagRule::X86VectorTest => "x86_vector_test_flags",
                     };
                     let lhs = expression.value(left);
                     let rhs = expression.value(right);
@@ -999,6 +1007,16 @@ fn render_instructions(
                         .iter()
                         .map(|operand| expression.value(operand))
                         .collect();
+                    if let crate::ir::Aarch64FloatOp::ConditionalCompare {
+                        code, fallback, ..
+                    } = op
+                    {
+                        if *code < 14 {
+                            args.push(format!("nzcv={}", expression.read(&Variable::Nzcv)));
+                        }
+                        args.push(format!("cond={code}"));
+                        args.push(format!("fallback={fallback}"));
+                    }
                     args.push(format!(
                         "fpcr={}",
                         expression.read(&system_register("fpcr"))
@@ -1347,6 +1365,27 @@ fn render_instructions(
                         format!("x86_cmpxchg{kind}{bits}({target}, {rax}, {source})"),
                     )
                 }
+                Effect::X86CompareExchange16B { address } => {
+                    let addr = expression.address(address);
+                    let rax = expression.read(&Variable::Register { root: "rax".into() });
+                    let rdx = expression.read(&Variable::Register { root: "rdx".into() });
+                    let rbx = expression.read(&Variable::Register { root: "rbx".into() });
+                    let rcx = expression.read(&Variable::Register { root: "rcx".into() });
+                    expression.x86_outputs(
+                        4,
+                        format!("x86_cmpxchg16b({addr}, {rax}, {rdx}, {rbx}, {rcx})"),
+                    )
+                }
+                Effect::X86PackedStringIndex {
+                    left,
+                    right,
+                    immediate,
+                } => {
+                    let left = expression.value(left);
+                    let right = expression.value(right);
+                    expression
+                        .x86_outputs(2, format!("x86_pcmpistri({left}, {right}, {immediate:#x})"))
+                }
                 Effect::X86CountBranch {
                     target,
                     counter,
@@ -1401,6 +1440,10 @@ fn render_instructions(
                         )
                     }
                     X86SystemOp::Rdtsc => expression.x86_outputs(2, "x86_rdtsc()".to_owned()),
+                    X86SystemOp::Xgetbv => {
+                        let xcr = expression.read(&Variable::Register { root: "rcx".into() });
+                        expression.x86_outputs(2, format!("x86_xgetbv(extract_bits({xcr}, 0, 32))"))
+                    }
                     // IR schema 33 only, which the legacy renderer never reads.
                     X86SystemOp::FastFail
                     | X86SystemOp::WindowsSystemCall
@@ -2092,6 +2135,18 @@ impl Expression<'_> {
                 let operands: Vec<String> =
                     operands.iter().map(|operand| self.value(operand)).collect();
                 format!("aarch64_{}({})", op.name(), operands.join(", "))
+            }
+            Value::X86Intrinsic { op, operands } => {
+                let mut shown: Vec<String> = operands
+                    .get(op.hidden_operands()..)
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|operand| self.value(operand))
+                    .collect();
+                if let Some(trailing) = op.trailing_argument() {
+                    shown.push(trailing.to_owned());
+                }
+                format!("{}({})", op.name(), shown.join(", "))
             }
             Value::Aarch64Aes {
                 op,
@@ -3585,6 +3640,7 @@ mod tests {
                 &mut built,
                 output.side.as_ref(),
                 false,
+                None,
                 false,
                 output.ir.schema_version,
             );

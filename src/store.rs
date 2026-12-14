@@ -11,8 +11,9 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use sha2_fast::{Digest as FastDigest, Sha256 as FastSha256};
+use sha2_fast::{Digest, Sha256};
+
+use crate::fast_hash::{copy_into_sha256, encode_sha256_hex, sha256_bytes, sha256_hex};
 
 use crate::analysis::{
     AnalysisProfile, AnalysisStatus, Block, BoundaryConfidence, FunctionGraph, Limits,
@@ -135,8 +136,7 @@ const PE_FH4_RETHROW_ANALYZER: &str = concat!(identity_version!(), "+reachable-d
 /// functions of an ARM64X image are saved as PE x86-64 graphs.
 const PE_AARCH64_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v49");
 /// PE i386 with 32-bit import slots and callee stack evidence (sweep
-/// profile v120, `AnalysisProfile::I386Abi`, and one-function commands
-/// under `AnalysisProfile::Current`).
+/// profile v120, `AnalysisProfile::I386Abi`).
 const PE_I386_ABI_ANALYZER: &str =
     concat!(identity_version!(), "+reachable-disassembly-i386-abi-v1");
 /// PE x64 under `AnalysisProfile::PrePeAnySizeDirectory` (sweep profile
@@ -148,6 +148,86 @@ const PE_UNWIND_IN_CODE_ANALYZER: &str = concat!(
     identity_version!(),
     "+reachable-disassembly-pe-unwind-in-code-v1"
 );
+/// ELF AArch64 under `AnalysisProfile::Current` (sweep profile v142 and
+/// one-function commands): extended AArch64 callee summaries (`x18`, schema 62
+/// callee lifting, non-recursive `noreturn`/jump-table analysis, and `NoReturn`
+/// path filtering). Sweeps up to v140 arrive as `PreAarch64CalleeEffects` and
+/// keep `GO_PANIC_ANALYZER`.
+const ELF_AARCH64_CALLEE_EFFECTS_ANALYZER: &str = concat!(
+    identity_version!(),
+    "+reachable-disassembly-elf-aarch64-callee-effects-v1"
+);
+
+/// From sweep v145 for little-endian ELF AArch64: callee summaries consume
+/// `Effect::BoundedOpaque` register sets, allow `Partial` graphs with
+/// off-path trap blocks, propagate across local direct tail jumps `b target`,
+/// and raise nesting/callee caps. v142 sweeps arrive as
+/// `AnalysisProfile::PreAarch64CalleeEffectsV2` and keep
+/// `ELF_AARCH64_CALLEE_EFFECTS_ANALYZER`.
+const ELF_AARCH64_CALLEE_EFFECTS_V2_ANALYZER: &str = concat!(
+    identity_version!(),
+    "+reachable-disassembly-elf-aarch64-callee-effects-v2"
+);
+
+/// ELF x86-64 sweeps v146 (`AnalysisProfile::PreStrictTraps`) for an image
+/// without Go functions: a call whose callee ends every path in a call
+/// followed by a trap does not return
+/// (`analysis::NoReturnRules::TrapAfterCallV1`). v144 and earlier sweeps
+/// arrive as `AnalysisProfile::PreTrapNoReturn` and keep theirs.
+const ELF_X64_TRAP_NORETURN_ANALYZER: &str = concat!(
+    identity_version!(),
+    "+reachable-disassembly-elf-x64-trap-noreturn-v1"
+);
+
+/// ELF AArch64 sweeps v147 (`AnalysisProfile::PreStrictTraps`): v3 callee
+/// summaries (`callee_effects::SummaryMode::TrapChecked`), which summarize
+/// a partial graph only when every trap that ends one of its paths is
+/// `brk #1` or `udf`. v145 sweeps arrive as
+/// `AnalysisProfile::PreTrapNoReturn` and keep
+/// `ELF_AARCH64_CALLEE_EFFECTS_V2_ANALYZER`.
+const ELF_AARCH64_TRAP_NORETURN_ANALYZER: &str = concat!(
+    identity_version!(),
+    "+reachable-disassembly-elf-aarch64-callee-effects-v3"
+);
+
+/// ELF x86-64 under `AnalysisProfile::PreElfClosure` (sweep v151): v150's graphs, an unguarded table's rows read under
+/// `jump_table::UnguardedRows::Bounded` (they stop at the next table the
+/// image's code addresses, a destination in a part of the function outside
+/// its extent is a case, and a table no bound ends is not exhaustive).
+const ELF_X64_ROW_BOUNDS_ANALYZER: &str = concat!(
+    identity_version!(),
+    "+reachable-disassembly-elf-x64-unguarded-rows-v2"
+);
+
+/// ELF x86-64 sweeps v150 (`AnalysisProfile::PreRowBounds`): v148's graphs,
+/// an unguarded table's rows read under
+/// `jump_table::UnguardedRows::Proved` (a masked selector bounds the rows,
+/// and they stop at the first destination inside a decoded instruction).
+const ELF_X64_RUST_TABLES_ANALYZER: &str = concat!(
+    identity_version!(),
+    "+reachable-disassembly-elf-x64-unguarded-rows-v1"
+);
+
+/// ELF x86-64 sweeps v148 (`AnalysisProfile::PreRustTables`) for an image
+/// without Go functions: v146's proofs, where only
+/// `ud2`, `int 0x29` or `int3` padding past the function's declared end
+/// after a call ends a path, and a nested call that needs its call site's
+/// evidence grounds nothing (`analysis::NoReturnRules::TrapAfterCall`).
+const ELF_X64_STRICT_TRAP_ANALYZER: &str = concat!(
+    identity_version!(),
+    "+reachable-disassembly-elf-x64-trap-noreturn-v2"
+);
+
+/// ELF AArch64 under `AnalysisProfile::Current` (sweep v149 and
+/// one-function commands): v4 callee summaries
+/// (`callee_effects::SummaryMode::TrapCheckedStrict`), which summarize a
+/// partial graph only when every warning is one a summary explains, any
+/// `brk #imm16` or `udf #imm16` among the traps.
+const ELF_AARCH64_STRICT_TRAP_ANALYZER: &str = concat!(
+    identity_version!(),
+    "+reachable-disassembly-elf-aarch64-callee-effects-v4"
+);
+
 /// PE x64 under `AnalysisProfile::PrePeTolerantDirectory` (sweep profile
 /// v138, and one-function commands before v139): the rules of
 /// `PE_UNWIND_IN_CODE_ANALYZER`, with the jump tables of unoptimized code
@@ -373,8 +453,13 @@ fn read_stored_input<T>(root: &Path, binary_id: &str, read: impl Fn(&mut File) -
         Some(read(&mut file))
     })
 }
-/// ELF x86-64 under `AnalysisProfile::PreShiftedDispatch` (sweep v137, and
-/// one-function commands before v145):
+const ELF_X64_STRICT_TABLES_ANALYZER: &str = concat!(
+    identity_version!(),
+    "+reachable-disassembly-elf-x64-strict-tables-v1"
+);
+
+/// ELF x86-64 under `AnalysisProfile::PreStrictTables` (sweep v152 and
+/// sweep v137):
 /// the PLT export analyzer's rules, with the jump tables of unoptimized
 /// code recovered too (`jump_table::infer_all`). Sweep v132 arrives as
 /// `PreUnoptimizedDispatch` and keeps `ELF_PLT_EXPORTS_ANALYZER`; earlier
@@ -634,6 +719,11 @@ fn analyzer_version(
     // the sweeps before v130.
     let pe_x64 = format == "pe" && architecture == "x86_64";
     let profile = match profile {
+        AnalysisProfile::PrePeAnySizeDirectory | AnalysisProfile::PeAnySizeDirectory
+            if crate::analysis::noreturn_closure_applies(format, architecture) =>
+        {
+            AnalysisProfile::PreXbeKernelImports
+        }
         AnalysisProfile::PeAnySizeDirectory if pe_x64 => return PE_ANY_SIZE_DIRECTORY_ANALYZER,
         AnalysisProfile::PrePeAnySizeDirectory | AnalysisProfile::PeAnySizeDirectory => {
             AnalysisProfile::Current
@@ -646,15 +736,55 @@ fn analyzer_version(
     if matches!(profile, AnalysisProfile::I386Abi)
         || (matches!(
             profile,
-            AnalysisProfile::Current | AnalysisProfile::PrePeUnwindInCode
+            AnalysisProfile::Current
+                | AnalysisProfile::PrePeUnwindInCode
+                | AnalysisProfile::PreTrapNoReturn
+                | AnalysisProfile::PreStrictTraps
+                | AnalysisProfile::PreRustTables
+                | AnalysisProfile::PreRowBounds
         ) && format == "pe"
             && architecture == "i386")
     {
         return PE_I386_ABI_ANALYZER;
     }
     let profile = match profile {
+        AnalysisProfile::PreElfClosure => AnalysisProfile::Current,
+        other => other,
+    };
+    let elf_aarch64 = format == "elf" && crate::aarch64::is_aarch64(architecture);
+    if elf_aarch64 {
+        match profile {
+            AnalysisProfile::Current
+            | AnalysisProfile::PreRustTables
+            | AnalysisProfile::PreRowBounds => {
+                return ELF_AARCH64_STRICT_TRAP_ANALYZER;
+            }
+            AnalysisProfile::PreStrictTraps => return ELF_AARCH64_TRAP_NORETURN_ANALYZER,
+            AnalysisProfile::PreTrapNoReturn => return ELF_AARCH64_CALLEE_EFFECTS_V2_ANALYZER,
+            AnalysisProfile::PreAarch64CalleeEffectsV2 => {
+                return ELF_AARCH64_CALLEE_EFFECTS_ANALYZER;
+            }
+            _ => {}
+        }
+    }
+    if format == "elf" && architecture == "x86_64" {
+        match profile {
+            AnalysisProfile::Current => return ELF_X64_ROW_BOUNDS_ANALYZER,
+            AnalysisProfile::PreRowBounds => return ELF_X64_RUST_TABLES_ANALYZER,
+            AnalysisProfile::PreRustTables => return ELF_X64_STRICT_TRAP_ANALYZER,
+            AnalysisProfile::PreStrictTraps => return ELF_X64_TRAP_NORETURN_ANALYZER,
+            _ => {}
+        }
+    }
+    let profile = match profile {
         AnalysisProfile::PrePeUnwindInCode if pe_x64 => return PE_FH4_RETHROW_ANALYZER,
-        AnalysisProfile::PrePeUnwindInCode => AnalysisProfile::Current,
+        AnalysisProfile::PrePeUnwindInCode
+        | AnalysisProfile::PreAarch64CalleeEffects
+        | AnalysisProfile::PreAarch64CalleeEffectsV2
+        | AnalysisProfile::PreTrapNoReturn
+        | AnalysisProfile::PreStrictTraps
+        | AnalysisProfile::PreRustTables
+        | AnalysisProfile::PreRowBounds => AnalysisProfile::Current,
         profile => profile,
     };
     if matches!(profile, AnalysisProfile::MachoEarlyStackFailure)
@@ -1207,6 +1337,14 @@ impl ImportRootAnchor {
                 }
                 Err(error) => {
                     at_step(StoreExclusionStep::OpenFailed);
+                    // The open found no store, and the store is there now: a
+                    // concurrent request created it in between. Look again,
+                    // through the store this time.
+                    let missed = error.chain().any(|cause| {
+                        cause
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|io| io.kind() == ErrorKind::NotFound)
+                    });
                     match fs::symlink_metadata(store_root) {
                         Err(missing) if missing.kind() == ErrorKind::NotFound => {
                             ensure!(retry == 0, "snapshot store disappeared during import retry");
@@ -1227,10 +1365,7 @@ impl ImportRootAnchor {
                                 }
                             }
                         }
-                        // The store was created after the open failed: the
-                        // first write of a concurrent request makes it. Open
-                        // it again.
-                        Ok(_) if retry == 0 => continue,
+                        Ok(_) if missed && retry == 0 => continue,
                         _ => return Err(error.context("opening the store root to exclude it")),
                     }
                 }
@@ -1320,7 +1455,7 @@ fn copy_input(
     mut capture: Option<&mut Vec<u8>>,
 ) -> Result<(u64, String)> {
     let mut reader = BufReader::with_capacity(1024 * 1024, input);
-    let mut hasher = FastSha256::new();
+    let mut hasher = Sha256::new();
     let mut copied = 0_u64;
     let mut buffer = [0_u8; 64 * 1024];
     loop {
@@ -1347,12 +1482,8 @@ fn copy_input(
     Ok((copied, fast_sha256_hex(hasher)))
 }
 
-fn fast_sha256_hex(hasher: FastSha256) -> String {
-    hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+fn fast_sha256_hex(hasher: Sha256) -> String {
+    encode_sha256_hex(&hasher.finalize())
 }
 
 /// A temporary copy whose digest identifies the copied bytes.
@@ -1882,7 +2013,7 @@ pub fn save_child_origin(root: &Path, origin: &serde_json::Value) -> Result<Stri
     if bytes.len() as u64 > MAX_CHILD_ORIGIN_BYTES {
         bail!("child origin exceeds the storage limit");
     }
-    let id = format!("{:x}", Sha256::digest(&bytes));
+    let id = sha256_hex(&bytes);
     let directory = store_directory(root, &["origins", &id[..2]], true)?;
     replace_record_file(&directory, &format!("{id}.json"), &bytes)?;
     #[cfg(unix)]
@@ -1906,8 +2037,7 @@ pub fn read_child_origin(root: &Path, id: &str) -> Result<serde_json::Value> {
     opened
         .take(MAX_CHILD_ORIGIN_BYTES + 1)
         .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_CHILD_ORIGIN_BYTES || format!("{:x}", Sha256::digest(&bytes)) != id
-    {
+    if bytes.len() as u64 > MAX_CHILD_ORIGIN_BYTES || sha256_hex(&bytes) != id {
         bail!("child origin failed size or SHA-256 verification");
     }
     Ok(serde_json::from_slice(&bytes)?)
@@ -2057,7 +2187,7 @@ fn read_jni_member(
         bytes.len() as u64 == size,
         "APK JNI member has a different decoded size"
     );
-    member.binary_id = format!("{:x}", Sha256::digest(&bytes));
+    member.binary_id = sha256_hex(&bytes);
     member.validate(parent_size)?;
     Ok((member, bytes))
 }
@@ -2147,9 +2277,9 @@ pub fn resolve_android_jni_binding_from_apk(
     );
     // Authenticate the exact open descriptor that will supply the ZIP bytes.
     let mut digest = Sha256::new();
-    let hashed = std::io::copy(&mut (&mut parent).take(parent_size + 1), &mut digest)?;
+    let hashed = copy_into_sha256(&mut (&mut parent).take(parent_size + 1), &mut digest)?;
     ensure!(
-        hashed == parent_size && format!("{:x}", digest.finalize()) == parent_binary_id,
+        hashed == parent_size && encode_sha256_hex(&digest.finalize()) == parent_binary_id,
         "APK JNI parent failed SHA-256 verification"
     );
     let [dex, elf] = selected_jni_members(&mut parent, dex_member_index, elf_member_index)?;
@@ -2194,7 +2324,7 @@ fn save_android_jni_binding(root: &Path, binding: &AndroidJniBinding) -> Result<
         bytes.len() as u64 <= MAX_JNI_BINDING_BYTES,
         "APK JNI binding exceeds the storage limit"
     );
-    let id = format!("{:x}", Sha256::digest(&bytes));
+    let id = sha256_hex(&bytes);
     let directory = store_directory(root, &["android-jni-bindings", &id[..2]], true)?;
     let name = format!("{id}.json");
     let temporary = unique_temp_path(&directory, &name)?;
@@ -2247,8 +2377,7 @@ pub fn read_android_jni_binding(root: &Path, binding_id: &str) -> Result<Android
     #[cfg(target_os = "macos")]
     mac_same_file(&opened, &file)?;
     ensure!(
-        bytes.len() as u64 <= MAX_JNI_BINDING_BYTES
-            && format!("{:x}", Sha256::digest(&bytes)) == id,
+        bytes.len() as u64 <= MAX_JNI_BINDING_BYTES && sha256_hex(&bytes) == id,
         "APK JNI binding failed size or SHA-256 verification"
     );
     let mut binding: AndroidJniBinding =
@@ -3193,7 +3322,7 @@ pub fn hash_file(path: &Path) -> Result<String> {
 pub(crate) fn hash_open_file(file: &mut File) -> Result<String> {
     file.seek(SeekFrom::Start(0))?;
     let mut reader = BufReader::with_capacity(1024 * 1024, file);
-    let mut hasher = FastSha256::new();
+    let mut hasher = Sha256::new();
     let mut buffer = [0_u8; 64 * 1024];
     loop {
         let count = reader.read(&mut buffer)?;
@@ -3210,7 +3339,7 @@ pub(crate) fn hash_open_file(file: &mut File) -> Result<String> {
 /// byte beyond the cap so an oversized stream is rejected before reuse.
 pub(crate) fn hash_open_file_bounded(file: &mut File, max_bytes: u64) -> Result<String> {
     file.seek(SeekFrom::Start(0))?;
-    let mut hasher = FastSha256::new();
+    let mut hasher = Sha256::new();
     let mut total = 0_u64;
     let mut buffer = [0_u8; 64 * 1024];
     loop {
@@ -3348,13 +3477,13 @@ fn open_batch_graph(located: batch_pack::Located, use_cache: bool) -> Result<Sto
         let opened = File::open(located.container())?;
         trust::admit_local_cached_file(root, located.container(), &opened)?;
     }
-    let artifact_id = located.artifact_id()?;
     if located.is_derived() {
-        return derived::open(&located, artifact_id, use_cache);
+        return derived::open(&located, use_cache);
     }
     let length = located.payload_bytes();
     // Paged reads pass `use_cache`; a whole-graph load streams the payload.
     let (encoded, payload) = located.open(MAX_MANIFEST_BYTES, use_cache)?;
+    let artifact_id = crate::fast_hash::sha256_hex(&encoded);
     let decode = |encoded: &[u8]| decode_manifest(encoded, &artifact_id, Some(length));
     let manifest = if use_cache {
         GRAPH_CACHE.get_or_decode(&artifact_id, length, encoded, decode)?
@@ -3430,7 +3559,7 @@ fn decode_manifest(
     artifact_id: &str,
     payload_bytes: Option<u64>,
 ) -> Result<Manifest> {
-    if format!("{:x}", Sha256::digest(encoded)) != artifact_id {
+    if sha256_hex(encoded) != artifact_id {
         bail!("manifest failed SHA-256 verification");
     }
     let manifest: Manifest = serde_json::from_slice(encoded)?;
@@ -3883,6 +4012,12 @@ fn current_manifest(
                     | PE_AARCH64_ANALYZER
                     | PE_I386_ABI_ANALYZER
                     | PE_UNWIND_IN_CODE_ANALYZER
+                    | ELF_X64_TRAP_NORETURN_ANALYZER
+                    | ELF_AARCH64_TRAP_NORETURN_ANALYZER
+                    | ELF_X64_STRICT_TRAP_ANALYZER
+                    | ELF_X64_RUST_TABLES_ANALYZER
+                    | ELF_X64_ROW_BOUNDS_ANALYZER
+                    | ELF_AARCH64_STRICT_TRAP_ANALYZER
                     | PE_DISPATCH_FORMS_ANALYZER
                     | PE_TOLERANT_DIRECTORY_ANALYZER
                     | PE_NORETURN_CLOSURE_ANALYZER
@@ -3895,6 +4030,7 @@ fn current_manifest(
                     | PE_ANY_SIZE_DIRECTORY_ANALYZER
                     | ARM32_ELF_CORE_ANALYZER
                     | ELF_X64_UNOPTIMIZED_DISPATCH_ANALYZER
+                    | ELF_X64_STRICT_TABLES_ANALYZER
                     | PE_SWITCH_BOUNDS_ANALYZER
                     | PE_REMAPPED_SWITCH_ANALYZER
                     | PE_DISPATCH_REENTRY_ANALYZER
@@ -3908,6 +4044,8 @@ fn current_manifest(
                         manifest.arm_mode,
                     )
                     || reusable_for(profile, manifest, directory_alike)
+                    || (matches!(profile, AnalysisProfile::PreStrictTables)
+                        && resolves_every_dispatch(manifest))
             },
         )
         && manifest.loader_profile == executable_loader_profile(&manifest.format)
@@ -3982,7 +4120,7 @@ fn read_lookup(path: &Path) -> Result<LookupRecord> {
         bail!("invalid function lookup record length");
     }
     let (checksum, payload) = encoded.split_at(32);
-    if checksum != &Sha256::digest(payload)[..] {
+    if checksum != &sha256_bytes(payload)[..] {
         bail!("function lookup record failed SHA-256 verification");
     }
     Ok(serde_json::from_slice(payload)?)
@@ -3990,7 +4128,7 @@ fn read_lookup(path: &Path) -> Result<LookupRecord> {
 
 fn write_lookup(dir: &Path, name: &str, record: &LookupRecord) -> Result<()> {
     let payload = serde_json::to_vec(record)?;
-    let mut encoded = Sha256::digest(&payload).to_vec();
+    let mut encoded = sha256_bytes(&payload).to_vec();
     encoded.extend(payload);
     replace_record_file(dir, name, &encoded)
 }
@@ -4085,8 +4223,16 @@ fn best_function_dir_manifest(
             | AnalysisProfile::PreMachoTypedLsda
             | AnalysisProfile::PreXbeKernelImports
             | AnalysisProfile::PrePeUnwindInCode
+            | AnalysisProfile::PreAarch64CalleeEffects
+            | AnalysisProfile::PreAarch64CalleeEffectsV2
+            | AnalysisProfile::PreTrapNoReturn
+            | AnalysisProfile::PreStrictTraps
+            | AnalysisProfile::PreRustTables
+            | AnalysisProfile::PreRowBounds
+            | AnalysisProfile::PreElfClosure
             | AnalysisProfile::PreElfPltExports
             | AnalysisProfile::PreUnoptimizedDispatch
+            | AnalysisProfile::PreStrictTables
             | AnalysisProfile::PrePeAnySizeDirectory
             | AnalysisProfile::PeAnySizeDirectory
             | AnalysisProfile::PrePeTolerantDirectory
@@ -4476,7 +4622,7 @@ fn invalidate_lookup_hints(lookup: &Path) -> Result<()> {
         }
         // A clean directory has no selection to invalidate. Existing hints may
         // carry a generation of None, so check for hints under the lookup lock.
-        let generation = format!("{:x}", Sha256::digest(unique_suffix()?.as_bytes()));
+        let generation = sha256_hex(unique_suffix()?.as_bytes());
         replace_record_file(lookup, "generation", generation.as_bytes())?;
         sync_directory(lookup)?;
         return Ok(());
@@ -4564,10 +4710,40 @@ pub(crate) fn stage_function_in_batch(
     // Graphs of the function-bounds profile (sweeps v46 and later) are
     // stored in the compact encoding of `graph_codec`, from which a reader
     // rebuilds the pack without the input.
-    // Compact rebuilds use the original graph metadata. When the manifest
-    // must truncate targets, store the bounded pack itself in the batch.
+    const INDEXED_GRAPH_MIN_BLOCKS: usize = 257;
     let compact =
         profile.recovers_function_bounds() && graph.call_targets.len() <= MAX_GRAPH_CALL_TARGETS;
+    let wants_indexed = compact
+        && graph.exception_cleanup.is_some()
+        && graph.block_count() >= INDEXED_GRAPH_MIN_BLOCKS
+        && derived::within_limits(graph);
+    if compact && !wants_indexed {
+        // Fast zero-clone path for the common compact sweep graph: hash the
+        // canonical manifest directly via thread-local scratch without cloning
+        // fields or allocating per-block hex Strings or an encoded manifest Vec.
+        let (manifest_digest, block_digest) = hash_graph_manifest_only(binary_id, graph, profile)?;
+        trust::attest(&manifest_digest);
+        if check_published {
+            let dir = function_dir(root, binary_id, graph.entry)?;
+            let existing = pinned_graph_path(&dir, &manifest_digest)?;
+            if fs::symlink_metadata(&existing).is_ok() {
+                verify_existing_graph(existing, &block_digest)?;
+                return Ok((manifest_digest, None));
+            }
+        }
+        if let Some(staged) = derived::stage(graph, &manifest_digest)? {
+            return Ok((manifest_digest, Some(staged)));
+        }
+        // Rare fallback when `derived::stage` declines: encode full pack.
+        let mut encoder = batch_pack::EntryEncoder::new();
+        let encoded = encode_graph(&mut encoder, binary_id, graph, profile)?;
+        let staged = encoder.finish(
+            graph.entry,
+            batch_pack::Kind::Graph,
+            encoded.encoded_manifest,
+        )?;
+        return Ok((encoded.manifest_digest, Some(staged)));
+    }
     let mut encoder = batch_pack::EntryEncoder::new();
     let encoded = if compact {
         encode_graph(&mut std::io::sink(), binary_id, graph, profile)?
@@ -4586,10 +4762,7 @@ pub(crate) fn stage_function_in_batch(
         }
     }
     if compact {
-        if graph.exception_cleanup.is_some()
-            && derived::within_limits(graph)
-            && let Some(staged) = indexed_graph::stage(graph, &encoded)?
-        {
+        if wants_indexed && let Some(staged) = indexed_graph::stage(graph, &encoded)? {
             return Ok((encoded.manifest_digest, Some(staged)));
         }
         if let Some(staged) = derived::stage(graph, &encoded.manifest_digest)? {
@@ -4611,8 +4784,8 @@ fn verify_existing_graph(path: PathBuf, block_digest: &str) -> Result<()> {
     let (mut file, length) = existing.open_blocks()?;
     file.seek(SeekFrom::Start(0))?;
     let mut hasher = Sha256::new();
-    let read = std::io::copy(&mut file.take(length), &mut hasher)?;
-    if read != length || format!("{:x}", hasher.finalize()) != block_digest {
+    let read = copy_into_sha256(&mut file.take(length), &mut hasher)?;
+    if read != length || encode_sha256_hex(&hasher.finalize()) != block_digest {
         bail!("existing packed graph payload failed SHA-256 verification");
     }
     Ok(())
@@ -4624,23 +4797,6 @@ fn validate_graph_metadata(graph: &FunctionGraph) -> Result<()> {
         bail!("call target count exceeds current store limit {MAX_GRAPH_CALL_TARGETS}");
     }
     validate_analysis_metadata(graph)
-}
-
-fn validate_analysis_metadata(graph: &FunctionGraph) -> Result<()> {
-    if let Some(cleanup) = &graph.exception_cleanup
-        && cleanup.evidence.ordinary_block_count != graph.blocks.len()
-    {
-        bail!("exception cleanup has an inconsistent block partition");
-    }
-    if graph.warnings.len() > MAX_WARNINGS
-        || graph
-            .warnings
-            .iter()
-            .any(|warning| warning.len() > MAX_WARNING_BYTES)
-    {
-        bail!("warnings exceed current store metadata limits");
-    }
-    Ok(())
 }
 
 fn call_target_limit_reason() -> String {
@@ -4707,11 +4863,11 @@ fn encode_graph(
             start: block.start,
             offset,
             length,
-            sha256: format!("{:x}", Sha256::digest(&encoded)),
+            sha256: sha256_hex(&encoded),
         });
         offset = next_offset;
     }
-    let block_digest = format!("{:x}", hasher.finalize());
+    let block_digest = encode_sha256_hex(&hasher.finalize());
     let block_file = format!("blocks-{block_digest}.jsonl");
     let manifest = Manifest {
         store_version: STORE_VERSION,
@@ -4751,7 +4907,7 @@ fn encode_graph(
     if encoded_manifest.len() as u64 > MAX_MANIFEST_BYTES {
         bail!("manifest exceeds {MAX_MANIFEST_BYTES} bytes");
     }
-    let manifest_digest = format!("{:x}", Sha256::digest(&encoded_manifest));
+    let manifest_digest = sha256_hex(&encoded_manifest);
     Ok(EncodedGraph {
         manifest,
         encoded_manifest,
@@ -4761,6 +4917,308 @@ fn encode_graph(
     })
 }
 
+fn format_hex64(digest: &[u8; 32]) -> [u8; 64] {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0_u8; 64];
+    for (index, &byte) in digest.iter().enumerate() {
+        out[index * 2] = DIGITS[usize::from(byte >> 4)];
+        out[index * 2 + 1] = DIGITS[usize::from(byte & 0x0f)];
+    }
+    out
+}
+
+struct HexDigest([u8; 64]);
+
+impl Serialize for HexDigest {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        // INVARIANT: `format_hex64` writes only ASCII hex digits.
+        let text = std::str::from_utf8(&self.0).expect("hex digest is ASCII");
+        serializer.serialize_str(text)
+    }
+}
+
+struct BlockFileName([u8; 7 + 64 + 6]);
+
+impl BlockFileName {
+    fn from_digest(digest: &[u8; 64]) -> Self {
+        let mut buf = [0_u8; 77];
+        buf[..7].copy_from_slice(b"blocks-");
+        buf[7..71].copy_from_slice(digest);
+        buf[71..77].copy_from_slice(b".jsonl");
+        Self(buf)
+    }
+}
+
+impl Serialize for BlockFileName {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        // INVARIANT: `BlockFileName` holds ASCII prefix, hex digits, and suffix only.
+        let text = std::str::from_utf8(&self.0).expect("block filename is ASCII");
+        serializer.serialize_str(text)
+    }
+}
+
+#[derive(Serialize)]
+struct BorrowedBlockLocation {
+    start: u64,
+    offset: u64,
+    length: u64,
+    sha256: HexDigest,
+}
+
+/// Zero-clone mirror of [`Manifest`] with identical field order and serde
+/// attributes, used to compute the canonical `manifest_digest` directly into
+/// a streaming SHA-256 writer during batch sweep staging.
+#[derive(Serialize)]
+struct BorrowedManifest<'a> {
+    store_version: u32,
+    binary_id: &'a str,
+    analyzer_version: &'a str,
+    loader_profile: &'a str,
+    limits: Limits,
+    schema_version: u32,
+    stage: &'a str,
+    format: &'a str,
+    architecture: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    arm_mode: Option<crate::arm32::ArmMode>,
+    entry: u64,
+    status: &'a crate::analysis::AnalysisStatus,
+    boundary_confidence: &'a crate::analysis::BoundaryConfidence,
+    instruction_count: usize,
+    block_count: usize,
+    call_targets: &'a [u64],
+    call_targets_truncated: bool,
+    warnings: &'a [String],
+    warnings_truncated: bool,
+    block_file: BlockFileName,
+    block_index: &'a [BorrowedBlockLocation],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exception_cleanup: Option<&'a crate::analysis::ExceptionCleanupEvidence>,
+}
+
+struct GraphHashScratch {
+    block_buf: Vec<u8>,
+    block_index: Vec<BorrowedBlockLocation>,
+    manifest_buf: Vec<u8>,
+}
+
+impl Default for GraphHashScratch {
+    fn default() -> Self {
+        Self {
+            block_buf: Vec::with_capacity(4096),
+            block_index: Vec::with_capacity(32),
+            manifest_buf: Vec::with_capacity(16 * 1024),
+        }
+    }
+}
+
+thread_local! {
+    static GRAPH_HASH_SCRATCH: std::cell::RefCell<GraphHashScratch> =
+        std::cell::RefCell::new(GraphHashScratch::default());
+}
+
+struct GraphSha256Writer<'a> {
+    hash: Sha256,
+    buf: &'a mut Vec<u8>,
+    total: u64,
+    limit: u64,
+}
+
+impl<'a> GraphSha256Writer<'a> {
+    const CHUNK: usize = 16 * 1024;
+
+    fn new(buf: &'a mut Vec<u8>, limit: u64) -> Self {
+        buf.clear();
+        if buf.capacity() < Self::CHUNK {
+            buf.reserve(Self::CHUNK - buf.len());
+        }
+        Self {
+            hash: Sha256::new(),
+            buf,
+            total: 0,
+            limit,
+        }
+    }
+
+    fn flush_buf(&mut self) {
+        if !self.buf.is_empty() {
+            self.hash.update(&self.buf);
+            self.buf.clear();
+        }
+    }
+
+    fn finish(mut self) -> [u8; 32] {
+        self.flush_buf();
+        self.hash.finalize().into()
+    }
+}
+
+impl Write for GraphSha256Writer<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.write_all(bytes)?;
+        Ok(bytes.len())
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        let next = self.total.saturating_add(bytes.len() as u64);
+        if next > self.limit {
+            return Err(std::io::Error::other(format!(
+                "manifest exceeds {} bytes",
+                self.limit
+            )));
+        }
+        self.total = next;
+        if bytes.len() <= Self::CHUNK.saturating_sub(self.buf.len()) {
+            self.buf.extend_from_slice(bytes);
+            return Ok(());
+        }
+        self.flush_buf();
+        if bytes.len() >= Self::CHUNK {
+            self.hash.update(bytes);
+        } else {
+            self.buf.extend_from_slice(bytes);
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.flush_buf();
+        Ok(())
+    }
+}
+
+/// Compute `(manifest_digest, block_digest)` identically to [`encode_graph`]
+/// without writing blocks or cloning manifest fields.
+fn hash_graph_manifest_only(
+    binary_id: &str,
+    graph: &FunctionGraph,
+    profile: AnalysisProfile,
+) -> Result<(String, String)> {
+    let mut scratch = GRAPH_HASH_SCRATCH.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+    scratch.block_buf.clear();
+    scratch.block_index.clear();
+    scratch.manifest_buf.clear();
+
+    let result = (|| -> Result<(String, String)> {
+        let mut offset = 0_u64;
+        let mut whole_hasher = Sha256::new();
+        for block in graph.all_blocks() {
+            scratch.block_buf.clear();
+            serde_json::to_writer(&mut scratch.block_buf, block)?;
+            let length =
+                u64::try_from(scratch.block_buf.len()).context("block size exceeds u64")?;
+            let next_offset = offset
+                .checked_add(length)
+                .and_then(|end| end.checked_add(1))
+                .context("block file offset overflow")?;
+            if next_offset > semantic_pack::MAX_PACK_BYTES {
+                bail!("packed graph payload exceeds the pack size limit");
+            }
+            whole_hasher.update(&scratch.block_buf);
+            whole_hasher.update(b"\n");
+            let block_raw: [u8; 32] = Sha256::digest(&scratch.block_buf).into();
+            scratch.block_index.push(BorrowedBlockLocation {
+                start: block.start,
+                offset,
+                length,
+                sha256: HexDigest(format_hex64(&block_raw)),
+            });
+            offset = next_offset;
+        }
+        let whole_raw: [u8; 32] = whole_hasher.finalize().into();
+        let whole_hex = format_hex64(&whole_raw);
+        let block_digest = std::str::from_utf8(&whole_hex)
+            .expect("hex digest is ASCII")
+            .to_owned();
+        let borrowed = BorrowedManifest {
+            store_version: STORE_VERSION,
+            binary_id,
+            analyzer_version: analyzer_version(
+                profile,
+                &graph.format,
+                &graph.architecture,
+                graph.arm_mode,
+            ),
+            loader_profile: executable_loader_profile(&graph.format),
+            limits: graph.limits,
+            schema_version: graph.schema_version,
+            stage: &graph.stage,
+            format: &graph.format,
+            architecture: &graph.architecture,
+            arm_mode: graph.arm_mode,
+            entry: graph.entry,
+            status: &graph.status,
+            boundary_confidence: &graph.boundary_confidence,
+            instruction_count: graph.instruction_count,
+            block_count: graph.block_count(),
+            call_targets: &graph.call_targets,
+            call_targets_truncated: false,
+            warnings: &graph.warnings,
+            warnings_truncated: false,
+            block_file: BlockFileName::from_digest(&whole_hex),
+            block_index: &scratch.block_index,
+            exception_cleanup: graph
+                .exception_cleanup
+                .as_ref()
+                .map(|cleanup| &cleanup.evidence),
+        };
+        let mut writer = GraphSha256Writer::new(&mut scratch.manifest_buf, MAX_MANIFEST_BYTES);
+        serde_json::to_writer(&mut writer, &borrowed)?;
+        let manifest_raw = writer.finish();
+        Ok((encode_sha256_hex(&manifest_raw), block_digest))
+    })();
+
+    // Cap retained scratch capacity so a giant function never bloats worker RSS.
+    if scratch.block_buf.capacity() > 64 * 1024 {
+        scratch.block_buf = Vec::with_capacity(4096);
+    }
+    if scratch.block_index.capacity() > 512 {
+        scratch.block_index = Vec::with_capacity(32);
+    }
+    if scratch.manifest_buf.capacity() > 64 * 1024 {
+        scratch.manifest_buf = Vec::with_capacity(16 * 1024);
+    }
+    GRAPH_HASH_SCRATCH.with(|slot| *slot.borrow_mut() = scratch);
+    result
+}
+
+fn resolves_every_dispatch(manifest: &Manifest) -> bool {
+    manifest.format == "elf"
+        && manifest.architecture == "x86_64"
+        && manifest.analyzer_version == ELF_PLT_EXPORTS_ANALYZER
+        && !manifest.warnings_truncated
+        && !manifest
+            .warnings
+            .iter()
+            .any(|warning| warning.starts_with("unresolved indirect branch at "))
+}
+fn validate_analysis_metadata(graph: &FunctionGraph) -> Result<()> {
+    if let Some(cleanup) = &graph.exception_cleanup {
+        if cleanup.evidence.ordinary_block_count != graph.blocks.len() {
+            bail!("exception cleanup has an inconsistent block partition");
+        }
+        if cleanup.evidence.call_targets.len() > MAX_CALL_TARGETS {
+            bail!(
+                "exception cleanup call target count exceeds current store limit {MAX_CALL_TARGETS}"
+            );
+        }
+    }
+    if graph.warnings.len() > MAX_WARNINGS
+        || graph
+            .warnings
+            .iter()
+            .any(|warning| warning.len() > MAX_WARNING_BYTES)
+    {
+        bail!("warnings exceed current store metadata limits");
+    }
+    Ok(())
+}
 pub(crate) fn pinned_graph_semantic_profile(
     root: &Path,
     binary_id: &str,
@@ -4906,7 +5364,7 @@ impl BlockReader {
         );
         self.file.read_exact(&mut self.encoded)?;
         self.position = Some(record_end);
-        if format!("{:x}", Sha256::digest(&self.encoded)) != location.sha256 {
+        if sha256_hex(&self.encoded) != location.sha256 {
             bail!("stored block failed SHA-256 verification");
         }
         if self.packed {
@@ -5166,7 +5624,7 @@ pub fn export_function_pack(
         bail!("stored graph predates packed graphs");
     }
     let encoded = serde_json::to_vec(&*saved.manifest)?;
-    if format!("{:x}", Sha256::digest(&encoded)) != artifact_id {
+    if sha256_hex(&encoded) != artifact_id {
         bail!("manifest failed SHA-256 verification");
     }
     let (mut source, length) = saved.open_blocks()?;
@@ -5419,7 +5877,9 @@ fn earlier_release_of(
                 continue;
             };
             manifest.analyzer_version = format!("{release}+{suffix}");
-            if format!("{:x}", Sha256::digest(serde_json::to_vec(manifest)?)) == artifact_id {
+            if fast_sha256_hex(Sha256::new().chain_update(serde_json::to_vec(manifest)?))
+                == artifact_id
+            {
                 return Ok(Some(release));
             }
         }
@@ -5485,23 +5945,29 @@ mod derived {
         if !within_limits(graph) {
             return Ok(None);
         }
-        let encoded = graph_codec::encode(graph)?;
+        let encoded = match graph_codec::encode(graph) {
+            Ok(encoded) => encoded,
+            Err(err) if err.is::<graph_codec::CodecLimitExceeded>() => return Ok(None),
+            Err(err) => return Err(err),
+        };
         let header = encoded.header();
         if graph_codec::parse_header(&header, MAX_GRAPH_LOAD_BYTES).is_err() {
             return Ok(None);
         }
-        // The encoder compared every text the model spells; the rest of
-        // the encoding is checked by decoding it. Equal values write equal
-        // JSON, so the reader rebuilds the pin.
-        let rebuilt = graph_codec::decode_unspelled_versioned(
-            encoded.version(),
-            &encoded.structure,
-            &encoded.bytes,
-            &encoded.text,
-            &encoded.extra,
-        );
-        if !rebuilt.is_ok_and(|decoded| graph_codec::same_graph(&decoded, graph, false)) {
-            return Ok(None);
+        // The encoder compared every text the model spells; in debug and test
+        // builds, decode it again to verify the round-trip directly.
+        #[cfg(any(debug_assertions, test))]
+        {
+            let rebuilt = graph_codec::decode_unspelled_versioned(
+                encoded.version(),
+                &encoded.structure,
+                &encoded.bytes,
+                &encoded.text,
+                &encoded.extra,
+            );
+            if !rebuilt.is_ok_and(|decoded| graph_codec::same_graph(&decoded, graph, false)) {
+                return Ok(None);
+            }
         }
         let mut encoder = batch_pack::EntryEncoder::new();
         for (column, stream) in [
@@ -5646,6 +6112,7 @@ mod derived {
                 // unoptimized-dispatch analyzer; a graph of sweep v132 keeps
                 // the PLT export analyzer's name (`PreUnoptimizedDispatch`).
                 | ELF_X64_UNOPTIMIZED_DISPATCH_ANALYZER
+                | ELF_X64_STRICT_TABLES_ANALYZER
                 | ELF_NORETURN_CLOSURE_ANALYZER
                 | ELF_PLT_EXPORTS_ANALYZER
                 // `Current` names an ELF AArch64 graph with the
@@ -5710,8 +6177,7 @@ mod derived {
                 tried.push(version.to_owned());
                 encoded.manifest.analyzer_version = version.to_owned();
                 encoded.encoded_manifest = serde_json::to_vec(&encoded.manifest)?;
-                encoded.manifest_digest =
-                    format!("{:x}", Sha256::digest(&encoded.encoded_manifest));
+                encoded.manifest_digest = sha256_hex(&encoded.encoded_manifest);
                 if encoded.manifest_digest == artifact_id {
                     break;
                 }
@@ -5742,12 +6208,10 @@ mod derived {
         Ok((encoded.manifest, pack))
     }
 
-    pub(super) fn open(
-        located: &batch_pack::Located,
-        artifact_id: String,
-        use_cache: bool,
-    ) -> Result<StoredGraph> {
+    pub(super) fn open(located: &batch_pack::Located, use_cache: bool) -> Result<StoredGraph> {
         let container = located.container();
+        // Bound derived header read to 64 bytes before touching payload or cache.
+        let (artifact_id, header, mut payload) = located.open_derived(64, false)?;
         let cached = GRAPHS.lock().ok().and_then(|graphs| {
             graphs
                 .iter()
@@ -5764,8 +6228,11 @@ mod derived {
                     .and_then(|name| name.to_str())
                     .context("batch container is outside an object directory")?;
                 validate_binary_id(binary_id)?;
-                let (header, mut payload) = located.open(64, false)?;
-                if header.first() == Some(&indexed_graph::VERSION) {
+                if header
+                    .first()
+                    .copied()
+                    .is_some_and(indexed_graph::is_version)
+                {
                     payload.enable_indexed_reads(use_cache);
                     let (manifest, source) =
                         indexed_graph::open(located, &artifact_id, &header, payload, use_cache)?;
@@ -6001,7 +6468,7 @@ mod tests {
             .map(|index| (index as u8).wrapping_mul(37))
             .collect();
         fs::write(&path, &bytes)?;
-        let expected = format!("{:x}", Sha256::digest(&bytes));
+        let expected = sha256_hex(&bytes);
         assert_eq!(hash_open_file(&mut File::open(&path)?)?, expected);
         assert_eq!(
             hash_open_file_bounded(&mut File::open(&path)?, bytes.len() as u64)?,
@@ -6103,7 +6570,7 @@ mod tests {
             (&binding.dex_member, &dex[..]),
             (&binding.elf_member, &elf[..]),
         ] {
-            assert_eq!(record.binary_id, format!("{:x}", Sha256::digest(bytes)));
+            assert_eq!(record.binary_id, sha256_hex(bytes));
             assert_eq!(record.size, bytes.len() as u64);
             let local = record.local_header_offset as usize;
             let central = record.central_directory_offset as usize;
@@ -6388,10 +6855,7 @@ mod tests {
         file.read_exact(&mut packed_blocks)?;
         drop(file);
         assert_eq!(packed_blocks, legacy_blocks);
-        assert_eq!(
-            format!("{:x}", Sha256::digest(&manifest_bytes)),
-            saved.artifact_id
-        );
+        assert_eq!(sha256_hex(&manifest_bytes), saved.artifact_id);
         let dir = function_dir(&root, &binary_id, address)?;
         fs::write(dir.join(&manifest.block_file), &legacy_blocks)?;
         fs::write(pack.with_extension("json"), &manifest_bytes)?;
@@ -6571,7 +7035,7 @@ mod tests {
         };
         let root = std::env::temp_dir().join(format!("zword-child-{}", unique_suffix()?));
         let bytes = b"completed materialized child";
-        let id = format!("{:x}", Sha256::digest(bytes));
+        let id = sha256_hex(bytes);
         let dir = object_directory(&root, &id, true)?;
         let canonical = dir.join("input.bin");
         write_private(&canonical, b"damaged input")?;
@@ -6641,7 +7105,7 @@ mod tests {
         fs::remove_file(root.join("staging"))?;
 
         let bytes = b"verified but outside";
-        let id = format!("{:x}", Sha256::digest(bytes));
+        let id = sha256_hex(bytes);
         let source = outside.join(&id);
         fs::write(&source, bytes)?;
         let replaced = Materialization::new(&root)?;
@@ -6872,7 +7336,8 @@ mod tests {
             earlier
                 .analyzer_version
                 .replacen(concat!(identity_version!(), "+"), "0.0.9+", 1);
-        let earlier_pin = format!("{:x}", Sha256::digest(serde_json::to_vec(&earlier)?));
+        let earlier_pin =
+            fast_sha256_hex(Sha256::new().chain_update(serde_json::to_vec(&earlier)?));
         publish(
             derived::stage(&graph, &earlier_pin)?
                 .context("missing staged earlier-release graph")?,
@@ -7925,7 +8390,10 @@ mod tests {
         assert_eq!(located.len(), 1);
         assert!(located[0].is_derived());
         let (header, _) = located[0].open(64, false)?;
-        assert_eq!(header[0], indexed_graph::VERSION);
+        // Small FH4 exception-cleanup graphs (<= 256 blocks) now route through
+        // derived::stage (graph_codec v3) instead of indexed_graph.
+        assert!(!indexed_graph::is_version(header[0]));
+        assert!(crate::graph_codec::parse_header(&header, located[0].payload_bytes()).is_ok());
 
         let snapshot = open_snapshot(&batch.0, &binary_id)?;
         let mut permissions = fs::metadata(&snapshot)?.permissions();
@@ -8991,6 +9459,48 @@ mod tests {
         Ok(())
     }
 
+    /// The store is created right after an open of it missed (a concurrent
+    /// request creating it): the import looks again and excludes it.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_store_created_after_a_missed_open_is_reopened_for_exclusion() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let scratch = trust::tests::scratch("import-store-missed-open");
+        fs::create_dir(&scratch)?;
+        fs::set_permissions(&scratch, fs::Permissions::from_mode(0o700))?;
+        let scratch = scratch.canonicalize()?;
+        let imports = scratch.join("imports");
+        fs::create_dir(&imports)?;
+        let source = imports.join("sample.bin");
+        fs::write(&source, b"input")?;
+        let store = imports.join("store");
+        let anchor = ImportRootAnchor::new(&imports)?;
+        let mut missed = 0;
+        let (resolved, _) = anchor.resolve_file_outside_store_with(&source, &store, |step| {
+            if !matches!(step, StoreExclusionStep::OpenFailed) {
+                return;
+            }
+            missed += 1;
+            if !store.exists() {
+                fs::create_dir(&store).expect("create the store after the missed open");
+                fs::set_permissions(&store, fs::Permissions::from_mode(0o700))
+                    .expect("make the store private");
+            }
+        })?;
+        assert_eq!(missed, 1);
+        assert_eq!(resolved, source);
+        fs::write(store.join("private.bin"), b"stored")?;
+        assert!(
+            anchor
+                .resolve_file_outside_store(&store.join("private.bin"), &store)
+                .is_err()
+        );
+        drop(anchor);
+        fs::remove_dir_all(scratch)?;
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn an_import_handle_is_discarded_if_its_parent_becomes_the_store() -> Result<()> {
@@ -9344,6 +9854,162 @@ mod tests {
             assert_eq!(pinned.id, fresh.id, "saved base {save_base}");
         }
         let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_exception_cleanup_is_rejected() -> Result<()> {
+        let scratch = trust::tests::scratch("many-call-targets");
+        let root = scratch.join("store");
+        let binary_id = "2".repeat(64);
+        // Oversized exception_cleanup.evidence.call_targets is also rejected at write time.
+        let mut oversized_cleanup = small_graph(0x7000, 0x8000);
+        oversized_cleanup.exception_cleanup = Some(Box::new(crate::analysis::ExceptionCleanup {
+            evidence: crate::analysis::ExceptionCleanupEvidence {
+                ordinary_block_count: oversized_cleanup.blocks.len(),
+                code_end: 0x7010,
+                descriptor_file_offset: 0,
+                descriptor_bytes: String::new(),
+                lsda_address: None,
+                lsda_file_offset: None,
+                macho_lsda_type_table: None,
+                pe_scope_table: None,
+                go_recovery: None,
+                call_sites: Vec::new(),
+                status: AnalysisStatus::Partial,
+                call_targets: (0..(MAX_CALL_TARGETS as u64 + 1))
+                    .map(|i| 0x40_0000 + i * 0x10)
+                    .collect(),
+            },
+            blocks: Vec::new(),
+        }));
+        assert!(save_function(&root, &binary_id, &oversized_cleanup).is_err());
+
+        // Large (> 256-block) exception-cleanup graph routes through indexed_graph v5
+        // and round-trips identically to the standalone pack.
+        let mut large_eh = small_graph(0x9000, 0x9001);
+        large_eh.limits = Limits {
+            max_instructions: 4096,
+            max_blocks: 512,
+        };
+        large_eh.blocks.clear();
+        for i in 0..260u64 {
+            let addr = 0x9000 + i * 2;
+            large_eh.blocks.push(Block {
+                start: addr,
+                instructions: vec![crate::analysis::InstructionRecord {
+                    address: addr,
+                    size: 1,
+                    bytes: crate::analysis::RecordBytes::from_hex("c3").unwrap(),
+                    text: "ret".to_owned(),
+                    flow: "return".into(),
+                    successors: smallvec::SmallVec::new(),
+                    jump_table: None,
+                    thumb_it: None,
+                    go_call: None,
+                    pe_import: None,
+                    xbe_kernel_import: None,
+                }],
+                successors: smallvec::SmallVec::new(),
+            });
+        }
+        large_eh.instruction_count = 260;
+        large_eh.exception_cleanup = Some(Box::new(crate::analysis::ExceptionCleanup {
+            evidence: crate::analysis::ExceptionCleanupEvidence {
+                ordinary_block_count: 260,
+                code_end: 0x9000 + 260 * 2,
+                descriptor_file_offset: 0x80,
+                descriptor_bytes: "0123456789abcdef".to_owned(),
+                lsda_address: Some(0x1_0000),
+                lsda_file_offset: Some(0x100),
+                macho_lsda_type_table: None,
+                pe_scope_table: None,
+                go_recovery: None,
+                call_sites: Vec::new(),
+                status: AnalysisStatus::Complete,
+                call_targets: Vec::new(),
+            },
+            blocks: Vec::new(),
+        }));
+        let ref_saved = save_function(&root, &binary_id, &large_eh)?;
+        let ref_pack =
+            export_function_pack(&root, &binary_id, 0x9000, &ref_saved.artifact_id, 1 << 24)?;
+        let batch_root = scratch.join("batch-v5");
+        // A store root private to the user, as macOS requires of one.
+        private_directory_builder(true).create(&batch_root)?;
+        let mut snap_copy = vec![0u8; 64];
+        snap_copy[..4].copy_from_slice(b"\x7fELF");
+        let (staged_id, staged) =
+            stage_function_batch(&batch_root, &binary_id, &large_eh, AnalysisProfile::Current)?;
+        assert_eq!(staged_id, ref_saved.artifact_id);
+        let mut writer = batch_pack::BatchWriter::new(&batch_root, &binary_id)?;
+        writer.append(staged.context("large EH graph staged")?)?;
+        writer.commit()?;
+        let pack_dir = batch_pack::directory(&batch_root, &binary_id)?;
+        let located =
+            batch_pack::find(&pack_dir, 0x9000, batch_pack::Kind::Graph, Some(&staged_id))?;
+        assert_eq!(located.len(), 1);
+        let (hdr, _) = located[0].open(64, false)?;
+        assert_eq!(hdr[0], indexed_graph::VERSION);
+        assert_eq!(
+            export_function_pack(&batch_root, &binary_id, 0x9000, &staged_id, 1 << 24)?,
+            ref_pack
+        );
+        let (reloaded, reloaded_id) =
+            load_function_graph(&batch_root, &binary_id, 0x9000, Some(&staged_id), 4096, 512)?;
+        assert_eq!(reloaded_id, staged_id);
+        assert_eq!(reloaded.block_count(), 260);
+
+        let _ = fs::remove_dir_all(&scratch);
+        Ok(())
+    }
+
+    #[test]
+    fn hash_graph_manifest_only_matches_encode_graph_bit_for_bit() -> Result<()> {
+        let binary_id = "c".repeat(64);
+        let mut graph = small_graph(0x401000, 0x402000);
+        graph
+            .warnings
+            .push("indirect calls have unresolved targets".to_owned());
+        graph.arm_mode = Some(crate::arm32::ArmMode::Thumb);
+        let expected = encode_graph(
+            &mut std::io::sink(),
+            &binary_id,
+            &graph,
+            AnalysisProfile::Current,
+        )?;
+        let actual = hash_graph_manifest_only(&binary_id, &graph, AnalysisProfile::Current)?;
+        assert_eq!(actual, (expected.manifest_digest, expected.block_digest));
+
+        graph.arm_mode = None;
+        graph.exception_cleanup = Some(Box::new(crate::analysis::ExceptionCleanup {
+            evidence: crate::analysis::ExceptionCleanupEvidence {
+                ordinary_block_count: graph.blocks.len(),
+                code_end: 0x401010,
+                descriptor_file_offset: 0x100,
+                descriptor_bytes: "0102".to_owned(),
+                lsda_address: Some(0x405000),
+                lsda_file_offset: Some(0x500),
+                macho_lsda_type_table: None,
+                pe_scope_table: None,
+                go_recovery: None,
+                call_sites: Vec::new(),
+                status: AnalysisStatus::Complete,
+                call_targets: vec![0x402000],
+            },
+            blocks: Vec::new(),
+        }));
+        let expected_eh = encode_graph(
+            &mut std::io::sink(),
+            &binary_id,
+            &graph,
+            AnalysisProfile::Current,
+        )?;
+        let actual_eh = hash_graph_manifest_only(&binary_id, &graph, AnalysisProfile::Current)?;
+        assert_eq!(
+            actual_eh,
+            (expected_eh.manifest_digest, expected_eh.block_digest)
+        );
         Ok(())
     }
 }

@@ -2,23 +2,28 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::cil_pseudocode_store::{
-    CilPseudocodeArtifact, Profile, build_pseudocode_batch_with_snapshot,
+    CilPseudocodeArtifact, Profile, SharedCilInput, build_pseudocode_batch_with_snapshot,
     sweep_inventory_with_snapshot,
 };
+use crate::fast_hash::sha256_hex;
 use crate::store::{is_redirect, object_directory, validate_binary_id};
 use crate::sweep::{SweepResultStatus, SweepStatus, publish_json, read_json_for_store};
 use crate::sweep_results::{
-    self, BatchRecord, Isolated, checked_directory, claim_batch, is_transient, isolate_batch,
-    open_checked_lock, transient_member,
+    self, BatchRecord, Isolated, checked_directory, claim_group, claim_grouped_batch, is_transient,
+    isolate_batch, open_checked_lock, transient_candidate_member, transient_member,
 };
 
 pub const MAX_SWEEP_SLICE_METHODS: usize = sweep_results::MAX_BATCH_ROWS;
+pub const MAX_SWEEP_WORKERS: usize = 64;
+const RUN_CHUNK_METHODS: usize = sweep_results::MAX_RUN_ROWS;
+const WORKER_STACK_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_SWEEP_PAGE_ENTRIES: usize = 128;
 const MAX_SWEEP_METHODS: usize = 1_000_000;
 const MAX_PLAN_BYTES: u64 = 4096;
@@ -33,7 +38,7 @@ struct Plan {
 
 impl Plan {
     fn id(&self) -> Result<String> {
-        Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(self)?)))
+        Ok(sha256_hex(&serde_json::to_vec(self)?))
     }
 
     fn validate(&self) -> Result<Profile> {
@@ -208,11 +213,14 @@ impl Runner {
         );
         let results = checked_directory(&self.directory, "results", true)?;
         let claims_dir = checked_directory(&self.directory, "claims", true)?;
-        let claims = claim_batch(&claims_dir, 0, max_methods, || self.statuses(&results))?;
-        let mut processed = claims.len();
+        let claimed = claim_grouped_batch(&claims_dir, 0, RUN_CHUNK_METHODS, max_methods, || {
+            self.statuses(&results)
+        })?;
+        let mut processed = claimed.claims.len();
         if processed != 0 {
             let path = open()?;
-            let tokens: Vec<_> = claims
+            let tokens: Vec<_> = claimed
+                .claims
                 .iter()
                 .map(|(index, _)| method_token(*index))
                 .collect();
@@ -232,7 +240,9 @@ impl Runner {
                 error: Some(diagnostic),
             };
             let mut rows = Vec::with_capacity(processed);
-            for (((index, claim), token), artifact) in claims.iter().zip(tokens).zip(artifacts) {
+            for (((index, claim), token), artifact) in
+                claimed.claims.iter().zip(tokens).zip(artifacts)
+            {
                 let result = match artifact {
                     Isolated::Panicked(diagnostic) => failed(diagnostic),
                     // A store or I/O error may not repeat. Leave the row
@@ -256,11 +266,165 @@ impl Runner {
             }
             processed = rows.len();
             if processed != 0 {
-                sweep_results::publish_batch(&results, &rows)?;
+                publish_result_rows(&results, &rows)?;
             }
         }
-        drop(claims);
+        drop(claimed);
         Ok(self.summarize(&self.statuses(&results)?, Some(processed)))
+    }
+
+    /// Run a full resumable CIL sweep to completion across `workers` threads,
+    /// sharing one verified snapshot and parsed metadata instance and writing
+    /// compact 256-method `.cilpack` and contiguous `.zrun` files.
+    pub fn run_to_completion_with_snapshot(
+        &self,
+        workers: usize,
+        open: impl FnOnce() -> Result<PathBuf>,
+    ) -> Result<Progress> {
+        ensure!(
+            (1..=MAX_SWEEP_WORKERS).contains(&workers),
+            "CIL sweep workers must be 1..={MAX_SWEEP_WORKERS}"
+        );
+        let results = checked_directory(&self.directory, "results", true)?;
+        let claims_dir = checked_directory(&self.directory, "claims", true)?;
+        let initial_statuses = self.statuses(&results)?;
+        let method_count = self.plan.method_count;
+        let groups: Vec<usize> = (0..method_count.div_ceil(RUN_CHUNK_METHODS))
+            .filter(|&group| {
+                let start = group * RUN_CHUNK_METHODS;
+                let end = (start + RUN_CHUNK_METHODS).min(method_count);
+                initial_statuses[start..end]
+                    .iter()
+                    .any(|status| status.is_none())
+            })
+            .collect();
+        if groups.is_empty() {
+            return Ok(self.summarize(&initial_statuses, Some(0)));
+        }
+        let path = open()?;
+        let shared = SharedCilInput::open(&self.root, &self.plan.binary_id, &path, self.profile)?;
+        let next_group = AtomicUsize::new(0);
+        let total_processed = AtomicUsize::new(0);
+        let first_error: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+        let worker_count = workers.min(groups.len()).max(1);
+
+        std::thread::scope(|scope| {
+            for worker in 0..worker_count {
+                let spawn_result = std::thread::Builder::new()
+                    .name(format!("cil-sweep-{worker}"))
+                    .stack_size(WORKER_STACK_BYTES)
+                    .spawn_scoped(scope, || {
+                        // Signature limits are per method. Each worker needs its own
+                        // parser state, while the assembly bytes and pack index are shared.
+                        let parsed = shared.parse_metadata(self.profile);
+                        while let Some(&group) = {
+                            if first_error.lock().is_ok_and(|err| err.is_some()) {
+                                None
+                            } else {
+                                let idx = next_group.fetch_add(1, Ordering::Relaxed);
+                                groups.get(idx)
+                            }
+                        } {
+                            match self.run_group(group, &claims_dir, &results, &shared, &parsed) {
+                                Ok(count) => {
+                                    total_processed.fetch_add(count, Ordering::Relaxed);
+                                }
+                                Err(error) => {
+                                    if let Ok(mut slot) = first_error.lock()
+                                        && slot.is_none()
+                                    {
+                                        *slot = Some(error);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                if let Err(error) = spawn_result {
+                    if let Ok(mut slot) = first_error.lock()
+                        && slot.is_none()
+                    {
+                        *slot =
+                            Some(anyhow::Error::from(error).context("spawning CIL sweep worker"));
+                    }
+                    break;
+                }
+            }
+        });
+        if let Some(error) = first_error.into_inner().ok().flatten() {
+            return Err(error);
+        }
+        Ok(self.summarize(
+            &self.statuses(&results)?,
+            Some(total_processed.load(Ordering::Relaxed)),
+        ))
+    }
+
+    fn run_group(
+        &self,
+        group: usize,
+        claims_dir: &Path,
+        results: &Path,
+        shared: &SharedCilInput,
+        parsed: &Isolated<Option<Result<crate::clr::PseudocodeInput<'_>>>>,
+    ) -> Result<usize> {
+        let start = group * RUN_CHUNK_METHODS;
+        let end = (start + RUN_CHUNK_METHODS).min(self.plan.method_count);
+        let Some(claimed) = claim_group(claims_dir, group, start, end, || self.statuses(results))?
+        else {
+            return Ok(0);
+        };
+        let count = claimed.len();
+        let tokens: Vec<u32> = (0..count)
+            .map(|pos| method_token(claimed.index_at(pos)))
+            .collect();
+        let artifacts = isolate_batch(&tokens, |tokens| {
+            shared.build_chunk(
+                &self.root,
+                &self.plan.binary_id,
+                tokens,
+                parsed,
+                self.profile,
+            )
+        })?;
+        let failed = |diagnostic| MethodResult {
+            status: MethodStatus::Failed,
+            artifact_id: None,
+            error: Some(diagnostic),
+        };
+        let mut rows = Vec::with_capacity(count);
+        for (pos, (token, artifact)) in tokens.into_iter().zip(artifacts).enumerate() {
+            let index = claimed.index_at(pos);
+            let result = match artifact {
+                Isolated::Panicked(diagnostic) => failed(diagnostic),
+                Isolated::Built(Err(error)) if is_transient(&error) => {
+                    match transient_candidate_member(
+                        claims_dir,
+                        index,
+                        claimed.claim_file(pos),
+                        &error,
+                    ) {
+                        Some(diagnostic) => failed(diagnostic),
+                        None => continue,
+                    }
+                }
+                Isolated::Built(artifact) => self.method_result(token, artifact)?,
+            };
+            rows.push((
+                index,
+                StoredResult {
+                    sweep_id: self.sweep_id.clone(),
+                    token,
+                    result,
+                },
+            ));
+        }
+        let processed = rows.len();
+        if processed != 0 {
+            publish_result_rows(results, &rows)?;
+        }
+        drop(claimed);
+        Ok(processed)
     }
 
     fn method_result(
@@ -424,6 +588,24 @@ pub fn read_page(
     })
 }
 
+fn publish_result_rows(results: &Path, rows: &[(usize, StoredResult)]) -> Result<()> {
+    let contiguous = rows
+        .windows(2)
+        .all(|pair| pair[0].0.checked_add(1) == Some(pair[1].0));
+    if contiguous {
+        for chunk in rows.chunks(RUN_CHUNK_METHODS) {
+            let staged = sweep_results::stage_publication_chunk(results, chunk)?;
+            staged.sync()?;
+            staged.publish()?;
+        }
+    } else {
+        for chunk in rows.chunks(sweep_results::MAX_BATCH_ROWS) {
+            sweep_results::publish_batch(results, chunk)?;
+        }
+    }
+    Ok(())
+}
+
 fn method_token(index: usize) -> u32 {
     0x0600_0001 + index as u32
 }
@@ -569,6 +751,183 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn v3_to_v5_plans_sweep_one_managed_assembly_side_by_side() -> Result<()> {
+        let (_test_root, scratch) = test_materialization()?;
+        let root = scratch.directory();
+        let source = root.join("synthetic-3.dll");
+        fs::write(&source, synthetic_managed_pe(3))?;
+        let snapshot = snapshot_input(&source, root, default_max_input_bytes())?;
+        let binary_id = &snapshot.binary_id;
+
+        // A new plan is v5.
+        let prepared = prepare_with_snapshot(root, binary_id, &snapshot.path)?;
+        assert_eq!(prepared.method_count, 3);
+        let current = Runner::open(root, binary_id, &prepared.sweep_id)?
+            .run_with_snapshot(3, || Ok(snapshot.path.clone()))?;
+        assert_eq!(
+            (current.complete, current.pending, current.failed),
+            (3, 0, 0)
+        );
+
+        let mut plans = vec![(prepared.sweep_id, 5)];
+        for schema in [3, 4] {
+            let plan = format!(
+                r#"{{"binary_id":"{binary_id}","profile":"cil_pseudocode-v{schema}","method_count":3}}"#
+            );
+            let id = crate::fast_hash::sha256_hex(plan.as_bytes());
+            let directory = sweep_directory(root, binary_id, &id, true)?;
+            checked_directory(&directory, "claims", true)?;
+            checked_directory(&directory, "results", true)?;
+            fs::write(directory.join("plan.json"), plan)?;
+            let old = Runner::open(root, binary_id, &id)?
+                .run_with_snapshot(3, || Ok(snapshot.path.clone()))?;
+            assert_eq!((old.complete, old.pending, old.failed), (3, 0, 0));
+            plans.push((id, schema));
+        }
+
+        // All read back after the input is gone, each under its own schema.
+        fs::remove_file(&snapshot.path)?;
+        for (sweep_id, schema) in plans {
+            let page = read_page(root, binary_id, &sweep_id, 0, 3)?;
+            assert_eq!(page.entries.len(), 3);
+            for entry in page.entries {
+                let result = entry.result.context("a swept method has a result")?;
+                let artifact_id = result.artifact_id.context("a complete method is stored")?;
+                let doc =
+                    cil_pseudocode_store::page(root, binary_id, entry.token, &artifact_id, 0, 8)?;
+                assert_eq!(doc.artifact.metadata.schema_version, schema);
+                assert_eq!(doc.artifact.metadata.status, "complete");
+                let texts: Vec<_> = doc.lines.iter().map(|line| line.text.as_str()).collect();
+                // No tokens and no exception regions: these profiles print
+                // the same rows.
+                assert_eq!(
+                    texts,
+                    ["IL_0000: s0 = cil.ldc.i4.1(1)", "IL_0001: return s0"],
+                    "schema {schema}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_plan_resumes_with_legacy_artifacts() -> Result<()> {
+        let (_test_root, scratch) = test_materialization()?;
+        let root = scratch.directory();
+        let source = root.join("source");
+        fs::write(&source, b"not a PE")?;
+        let snapshot = snapshot_input(&source, root, default_max_input_bytes())?;
+        let binary_id = &snapshot.binary_id;
+        let plan = format!(
+            r#"{{"binary_id":"{binary_id}","profile":"cil_pseudocode-v1","method_count":2}}"#
+        );
+        let sweep_id = sha256_hex(plan.as_bytes());
+        let directory = sweep_directory(root, binary_id, &sweep_id, true)?;
+        checked_directory(&directory, "claims", true)?;
+        checked_directory(&directory, "results", true)?;
+        fs::write(directory.join("plan.json"), plan)?;
+
+        let runner = Runner::open(root, binary_id, &sweep_id)?;
+        assert_eq!(
+            runner
+                .run_with_snapshot(1, || Ok(snapshot.path.clone()))?
+                .pending,
+            1
+        );
+        let current = cil_pseudocode_store::build_with_snapshot(
+            root,
+            binary_id,
+            method_token(1),
+            &snapshot.path,
+        )?;
+        assert_eq!(current.metadata.schema_version, 5);
+        let runner = Runner::open(root, binary_id, &sweep_id)?;
+        let progress = runner.run_with_snapshot(1, || Ok(snapshot.path.clone()))?;
+        assert_eq!((progress.unsupported, progress.pending), (2, 0));
+        fs::remove_file(&snapshot.path)?;
+
+        let page = read_page(root, binary_id, &sweep_id, 0, 2)?;
+        for entry in page.entries {
+            let result = entry.result.unwrap();
+            assert_eq!(result.status, MethodStatus::Unsupported);
+            let artifact_id = result.artifact_id.unwrap();
+            assert_ne!(artifact_id, current.artifact_id);
+            let artifact =
+                cil_pseudocode_store::page(root, binary_id, entry.token, &artifact_id, 0, 1)?;
+            assert_eq!(artifact.artifact.metadata.schema_version, 1);
+        }
+        let artifact = cil_pseudocode_store::page(
+            root,
+            binary_id,
+            method_token(1),
+            &current.artifact_id,
+            0,
+            1,
+        )?;
+        assert_eq!(artifact.artifact.metadata.schema_version, 5);
+        Ok(())
+    }
+
+    #[test]
+    fn retries_uncommitted_claims_and_checks_paged_token_identity() {
+        let (_test_root, scratch) = test_materialization().unwrap();
+        let root = scratch.directory();
+        let binary_id = "0".repeat(64);
+        object_directory(root, &binary_id, true).unwrap();
+        let plan = Plan {
+            binary_id: binary_id.clone(),
+            profile: Profile::V1.name().to_owned(),
+            method_count: 2,
+        };
+        let sweep_id = plan.id().unwrap();
+        let directory = sweep_directory(root, &binary_id, &sweep_id, true).unwrap();
+        let claims = checked_directory(&directory, "claims", true).unwrap();
+        let results = checked_directory(&directory, "results", true).unwrap();
+        publish_json(&directory.join("plan.json"), &plan, MAX_PLAN_BYTES).unwrap();
+        let runner = Runner::open(root, &binary_id, &sweep_id).unwrap();
+        assert!(
+            runner
+                .run_with_snapshot(2, || bail!("snapshot temporarily unavailable"))
+                .is_err()
+        );
+        let locked = claim_grouped_batch(&claims, 0, RUN_CHUNK_METHODS, 2, || {
+            runner.statuses(&results)
+        })
+        .unwrap();
+        assert_eq!(locked.claims.len(), 2);
+        let skipped = runner
+            .run_with_snapshot(2, || panic!("all pending rows are locked"))
+            .unwrap();
+        assert_eq!(skipped.processed_this_call, Some(0));
+        drop(locked);
+
+        let failed = |token| StoredResult {
+            sweep_id: sweep_id.clone(),
+            token,
+            result: MethodResult {
+                status: MethodStatus::Failed,
+                artifact_id: None,
+                error: Some("fixture diagnostic".to_owned()),
+            },
+        };
+        sweep_results::publish_batch(
+            &results,
+            &[(0, failed(0x0600_0001)), (1, failed(0x0600_0001))],
+        )
+        .unwrap();
+        let progress = runner
+            .run_with_snapshot(2, || panic!("all rows are committed"))
+            .unwrap();
+        assert_eq!((progress.failed, progress.pending), (2, 0));
+        assert_eq!(progress.status, SweepStatus::Failed);
+        let page = read_page(root, &binary_id, &sweep_id, 0, 1).unwrap();
+        assert_eq!(page.entries[0].token, 0x0600_0001);
+        assert_eq!(page.next_offset, Some(1));
+        let error = read_page(root, &binary_id, &sweep_id, 1, 1).unwrap_err();
+        assert!(error.to_string().contains("MethodDef or plan mismatch"));
+    }
+
     /// Build a minimal valid PE32 managed assembly with `method_count` tiny
     /// methods (`ldc.i4.1; ret`) so full parallel sweep, `.cilpack` batching,
     /// offline reads, and integrity checks run without any external fixture.
@@ -605,15 +964,15 @@ mod tests {
             tables.extend_from_slice(&1u16.to_le_bytes());
             tables.extend_from_slice(&1u16.to_le_bytes());
         }
-        while !tables.len().is_multiple_of(4) {
+        while tables.len() % 4 != 0 {
             tables.push(0);
         }
         let mut strings_padded = strings.to_vec();
-        while !strings_padded.len().is_multiple_of(4) {
+        while strings_padded.len() % 4 != 0 {
             strings_padded.push(0);
         }
         let mut blobs_padded = blobs.to_vec();
-        while !blobs_padded.len().is_multiple_of(4) {
+        while blobs_padded.len() % 4 != 0 {
             blobs_padded.push(0);
         }
 
@@ -701,176 +1060,205 @@ mod tests {
     }
 
     #[test]
-    fn v3_to_v5_plans_sweep_one_managed_assembly_side_by_side() -> Result<()> {
+    fn full_parallel_cil_sweep_uses_compact_packs_and_serves_offline_pages() -> Result<()> {
         let (_test_root, scratch) = test_materialization()?;
         let root = scratch.directory();
-        let source = root.join("synthetic-3.dll");
-        fs::write(&source, synthetic_managed_pe(3))?;
+        let source = root.join("synthetic-400.dll");
+        fs::write(&source, synthetic_managed_pe(400))?;
         let snapshot = snapshot_input(&source, root, default_max_input_bytes())?;
         let binary_id = &snapshot.binary_id;
 
-        // A new plan is v5.
         let prepared = prepare_with_snapshot(root, binary_id, &snapshot.path)?;
-        assert_eq!(prepared.method_count, 3);
-        let current = Runner::open(root, binary_id, &prepared.sweep_id)?
-            .run_with_snapshot(3, || Ok(snapshot.path.clone()))?;
+        assert_eq!(prepared.method_count, 400);
+        assert_eq!(prepared.pending, 400);
+
+        let runner = Runner::open(root, binary_id, &prepared.sweep_id)?;
+        let done = runner.run_to_completion_with_snapshot(4, || Ok(snapshot.path.clone()))?;
+        assert_eq!(done.complete, 400);
+        assert_eq!(done.pending, 0);
+        assert_eq!(done.failed, 0);
+        assert_eq!(done.processed_this_call, Some(400));
+
+        // Verify compact storage: at most 2 `.cilpack` files, at most 2 result
+        // files, and zero loose per-method `.bin`/`.id`/`.lock` files.
+        let obj_dir = object_directory(root, binary_id, false)?;
+        let loose_count = fs::read_dir(&obj_dir)?
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("cil-pseudocode-")
+            })
+            .count();
+        assert_eq!(loose_count, 0, "expected zero loose per-method CIL files");
+        let packs_dir = obj_dir.join("cil-sweep-packs-v5");
+        let pack_files: Vec<PathBuf> = fs::read_dir(&packs_dir)?
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .collect();
         assert_eq!(
-            (current.complete, current.pending, current.failed),
-            (3, 0, 0)
+            pack_files.len(),
+            2,
+            "400 methods should fit in 2 .cilpack files"
+        );
+        let results_dir =
+            sweep_directory(root, binary_id, &prepared.sweep_id, false)?.join("results");
+        let result_count = fs::read_dir(&results_dir)?.count();
+        assert_eq!(
+            result_count, 2,
+            "400 methods should fit in 2 contiguous result files"
         );
 
-        let mut plans = vec![(prepared.sweep_id, 5)];
-        for schema in [3, 4] {
-            let plan = format!(
-                r#"{{"binary_id":"{binary_id}","profile":"cil_pseudocode-v{schema}","method_count":3}}"#
-            );
-            let id = format!("{:x}", Sha256::digest(plan.as_bytes()));
-            let directory = sweep_directory(root, binary_id, &id, true)?;
-            checked_directory(&directory, "claims", true)?;
-            checked_directory(&directory, "results", true)?;
-            fs::write(directory.join("plan.json"), plan)?;
-            let old = Runner::open(root, binary_id, &id)?
-                .run_with_snapshot(3, || Ok(snapshot.path.clone()))?;
-            assert_eq!((old.complete, old.pending, old.failed), (3, 0, 0));
-            plans.push((id, schema));
-        }
-
-        // All read back after the input is gone, each under its own schema.
+        // Remove snapshot and verify offline pinned page reads & integrity.
         fs::remove_file(&snapshot.path)?;
-        for (sweep_id, schema) in plans {
-            let page = read_page(root, binary_id, &sweep_id, 0, 3)?;
-            assert_eq!(page.entries.len(), 3);
-            for entry in page.entries {
-                let result = entry.result.context("a swept method has a result")?;
-                let artifact_id = result.artifact_id.context("a complete method is stored")?;
-                let doc =
-                    cil_pseudocode_store::page(root, binary_id, entry.token, &artifact_id, 0, 8)?;
-                assert_eq!(doc.artifact.metadata.schema_version, schema);
-                assert_eq!(doc.artifact.metadata.status, "complete");
-                let texts: Vec<_> = doc.lines.iter().map(|line| line.text.as_str()).collect();
-                // No tokens and no exception regions: these profiles print
-                // the same rows.
-                assert_eq!(
-                    texts,
-                    ["IL_0000: s0 = cil.ldc.i4.1(1)", "IL_0001: return s0"],
-                    "schema {schema}"
-                );
+        let page0 = read_page(root, binary_id, &prepared.sweep_id, 0, 128)?;
+        let page3 = read_page(root, binary_id, &prepared.sweep_id, 399, 1)?;
+        assert_eq!(page0.entries.len(), 128);
+        let first_id = page0.entries[0]
+            .result
+            .as_ref()
+            .unwrap()
+            .artifact_id
+            .as_ref()
+            .unwrap();
+        let last_id = page3.entries[0]
+            .result
+            .as_ref()
+            .unwrap()
+            .artifact_id
+            .as_ref()
+            .unwrap();
+        let first_doc =
+            cil_pseudocode_store::page(root, binary_id, method_token(0), first_id, 0, 8)?;
+        assert_eq!(first_doc.artifact.metadata.schema_version, 5);
+        assert_eq!(first_doc.lines.len(), 2);
+        assert!(first_doc.lines[0].text.contains("cil.ldc.i4.1(1)"));
+        assert!(first_doc.lines[1].text.contains("return s0"));
+        let last_doc =
+            cil_pseudocode_store::page(root, binary_id, method_token(399), last_id, 0, 8)?;
+        assert_eq!(last_doc.lines.len(), 2);
+
+        let integrity = read_integrity(root, binary_id, &prepared.sweep_id, 0, 64)?;
+        assert_eq!(integrity.entries.len(), 64);
+        assert!(
+            integrity
+                .entries
+                .iter()
+                .all(|e| e.integrity == sweep_results::ResultIntegrity::Verified)
+        );
+
+        // Tampering with a `.cilpack` byte must be rejected on read.
+        let target_pack = pack_files
+            .iter()
+            .find(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .contains("06000001")
+            })
+            .expect("first pack");
+        let mut bytes = fs::read(target_pack)?;
+        bytes[0] ^= 0xff;
+        fs::write(target_pack, bytes)?;
+        assert!(
+            cil_pseudocode_store::page(root, binary_id, method_token(0), first_id, 0, 8).is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_all_and_partial_slices_produce_zero_duplicates() -> Result<()> {
+        let (_test_root, scratch) = test_materialization()?;
+        let root = scratch.directory().to_path_buf();
+        let source = root.join("synthetic-600.dll");
+        fs::write(&source, synthetic_managed_pe(600))?;
+        let snapshot = snapshot_input(&source, &root, default_max_input_bytes())?;
+        let binary_id = snapshot.binary_id.clone();
+        let snap_path = snapshot.path.clone();
+
+        let prepared = prepare_with_snapshot(&root, &binary_id, &snap_path)?;
+        assert_eq!(prepared.method_count, 600);
+        let sweep_id = prepared.sweep_id.clone();
+        let barrier = std::sync::Barrier::new(3);
+
+        std::thread::scope(|scope| -> Result<()> {
+            let h1 = scope.spawn(|| -> Result<Progress> {
+                let runner = Runner::open(&root, &binary_id, &sweep_id)?;
+                barrier.wait();
+                runner.run_to_completion_with_snapshot(4, || Ok(snap_path.clone()))
+            });
+            let h2 = scope.spawn(|| -> Result<Progress> {
+                let runner = Runner::open(&root, &binary_id, &sweep_id)?;
+                barrier.wait();
+                runner.run_to_completion_with_snapshot(2, || Ok(snap_path.clone()))
+            });
+            let h3 = scope.spawn(|| -> Result<()> {
+                let runner = Runner::open(&root, &binary_id, &sweep_id)?;
+                barrier.wait();
+                loop {
+                    let progress = runner.run_with_snapshot(16, || Ok(snap_path.clone()))?;
+                    if progress.pending == 0 || progress.processed_this_call == Some(0) {
+                        break;
+                    }
+                }
+                Ok(())
+            });
+            h1.join().expect("cil --all 4 worker thread")?;
+            h2.join().expect("cil --all 2 worker thread")?;
+            h3.join().expect("cil partial slice thread")?;
+            Ok(())
+        })?;
+
+        let runner = Runner::open(&root, &binary_id, &sweep_id)?;
+        let done = runner.run_to_completion_with_snapshot(2, || Ok(snap_path.clone()))?;
+        assert_eq!(done.complete, 600);
+        assert_eq!(done.pending, 0);
+        assert_eq!(done.failed, 0);
+
+        let mut offset = 0;
+        let mut verified = 0;
+        while offset < 600 {
+            let page = read_integrity(&root, &binary_id, &sweep_id, offset, 128)?;
+            assert!(
+                page.entries
+                    .iter()
+                    .all(|e| e.integrity == sweep_results::ResultIntegrity::Verified)
+            );
+            verified += page.entries.len();
+            match page.next_offset {
+                Some(next) => offset = next,
+                None => break,
             }
         }
+        assert_eq!(verified, 600);
         Ok(())
     }
 
     #[test]
-    fn legacy_plan_resumes_with_legacy_artifacts() -> Result<()> {
+    fn transient_retry_counters_are_isolated_per_candidate_under_exclusive_group() -> Result<()> {
         let (_test_root, scratch) = test_materialization()?;
-        let root = scratch.directory();
-        let source = root.join("source");
-        fs::write(&source, b"not a PE")?;
-        let snapshot = snapshot_input(&source, root, default_max_input_bytes())?;
-        let binary_id = &snapshot.binary_id;
-        let plan = format!(
-            r#"{{"binary_id":"{binary_id}","profile":"cil_pseudocode-v1","method_count":2}}"#
-        );
-        let sweep_id = format!("{:x}", Sha256::digest(plan.as_bytes()));
-        let directory = sweep_directory(root, binary_id, &sweep_id, true)?;
-        checked_directory(&directory, "claims", true)?;
-        checked_directory(&directory, "results", true)?;
-        fs::write(directory.join("plan.json"), plan)?;
-
-        let runner = Runner::open(root, binary_id, &sweep_id)?;
-        assert_eq!(
-            runner
-                .run_with_snapshot(1, || Ok(snapshot.path.clone()))?
-                .pending,
-            1
-        );
-        let current = cil_pseudocode_store::build_with_snapshot(
-            root,
-            binary_id,
-            method_token(1),
-            &snapshot.path,
-        )?;
-        assert_eq!(current.metadata.schema_version, 5);
-        let runner = Runner::open(root, binary_id, &sweep_id)?;
-        let progress = runner.run_with_snapshot(1, || Ok(snapshot.path.clone()))?;
-        assert_eq!((progress.unsupported, progress.pending), (2, 0));
-        fs::remove_file(&snapshot.path)?;
-
-        let page = read_page(root, binary_id, &sweep_id, 0, 2)?;
-        for entry in page.entries {
-            let result = entry.result.unwrap();
-            assert_eq!(result.status, MethodStatus::Unsupported);
-            let artifact_id = result.artifact_id.unwrap();
-            assert_ne!(artifact_id, current.artifact_id);
-            let artifact =
-                cil_pseudocode_store::page(root, binary_id, entry.token, &artifact_id, 0, 1)?;
-            assert_eq!(artifact.artifact.metadata.schema_version, 1);
+        let claims_dir = checked_directory(scratch.directory(), "claims", true)?;
+        let err = anyhow::Error::from(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "simulated transient I/O error",
+        ));
+        // More than MAX_TRANSIENT_ATTEMPTS distinct candidates each taking one
+        // transient failure must all stay retryable.
+        for index in 0..(sweep_results::MAX_TRANSIENT_ATTEMPTS as usize + 2) {
+            assert!(
+                transient_candidate_member(&claims_dir, index, None, &err).is_none(),
+                "candidate {index} should not exhaust retries on its first attempt"
+            );
         }
-        let artifact = cil_pseudocode_store::page(
-            root,
-            binary_id,
-            method_token(1),
-            &current.artifact_id,
-            0,
-            1,
-        )?;
-        assert_eq!(artifact.artifact.metadata.schema_version, 5);
+        // Only candidate 0 reaches MAX_TRANSIENT_ATTEMPTS.
+        for _ in 2..sweep_results::MAX_TRANSIENT_ATTEMPTS {
+            assert!(transient_candidate_member(&claims_dir, 0, None, &err).is_none());
+        }
+        let exhausted = transient_candidate_member(&claims_dir, 0, None, &err)
+            .expect("candidate 0 should exhaust retries at MAX_TRANSIENT_ATTEMPTS");
+        assert!(exhausted.starts_with("retries_exhausted: "), "{exhausted}");
+        // Candidate 1 must remain unaffected by candidate 0's retries.
+        assert!(transient_candidate_member(&claims_dir, 1, None, &err).is_none());
         Ok(())
-    }
-
-    #[test]
-    fn retries_uncommitted_claims_and_checks_paged_token_identity() {
-        let (_test_root, scratch) = test_materialization().unwrap();
-        let root = scratch.directory();
-        let binary_id = "0".repeat(64);
-        object_directory(root, &binary_id, true).unwrap();
-        let plan = Plan {
-            binary_id: binary_id.clone(),
-            profile: Profile::V1.name().to_owned(),
-            method_count: 2,
-        };
-        let sweep_id = plan.id().unwrap();
-        let directory = sweep_directory(root, &binary_id, &sweep_id, true).unwrap();
-        let claims = checked_directory(&directory, "claims", true).unwrap();
-        let results = checked_directory(&directory, "results", true).unwrap();
-        publish_json(&directory.join("plan.json"), &plan, MAX_PLAN_BYTES).unwrap();
-        let runner = Runner::open(root, &binary_id, &sweep_id).unwrap();
-        assert!(
-            runner
-                .run_with_snapshot(2, || bail!("snapshot temporarily unavailable"))
-                .is_err()
-        );
-        let locked = claim_batch(&claims, 0, 2, || runner.statuses(&results)).unwrap();
-        assert_eq!(locked.len(), 2);
-        let skipped = runner
-            .run_with_snapshot(2, || panic!("all pending rows are locked"))
-            .unwrap();
-        assert_eq!(skipped.processed_this_call, Some(0));
-        drop(locked);
-
-        let failed = |token| StoredResult {
-            sweep_id: sweep_id.clone(),
-            token,
-            result: MethodResult {
-                status: MethodStatus::Failed,
-                artifact_id: None,
-                error: Some("fixture diagnostic".to_owned()),
-            },
-        };
-        sweep_results::publish_batch(
-            &results,
-            &[(0, failed(0x0600_0001)), (1, failed(0x0600_0001))],
-        )
-        .unwrap();
-        let progress = runner
-            .run_with_snapshot(2, || panic!("all rows are committed"))
-            .unwrap();
-        assert_eq!((progress.failed, progress.pending), (2, 0));
-        assert_eq!(progress.status, SweepStatus::Failed);
-        let page = read_page(root, &binary_id, &sweep_id, 0, 1).unwrap();
-        assert_eq!(page.entries[0].token, 0x0600_0001);
-        assert_eq!(page.next_offset, Some(1));
-        let error = read_page(root, &binary_id, &sweep_id, 1, 1).unwrap_err();
-        assert!(error.to_string().contains("MethodDef or plan mismatch"));
     }
 }

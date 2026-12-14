@@ -21,6 +21,8 @@
 //! Every type the layer prints is inferred and listed in the reply's
 //! `library_types` metadata with its evidence.
 
+use crate::fast_hash::FastHashMap;
+
 use super::hir::{Function, Op, RetLoc, Terminator, ValueId};
 use super::library_types::{VoidCallee, VoidExits};
 use super::summary::{FunctionSummary, Returns};
@@ -39,6 +41,14 @@ pub(crate) fn forget_void_results(
 ) -> Vec<VoidCallee> {
     if results.is_empty() {
         return Vec::new();
+    }
+    let mut users: FastHashMap<ValueId, Vec<ValueId>> = FastHashMap::default();
+    for block in &function.blocks {
+        for &id in block.phis.iter().chain(&block.body) {
+            function.value(id).op.for_each_operand(|operand| {
+                users.entry(operand).or_default().push(id);
+            });
+        }
     }
     let candidates: Vec<(ValueId, &VoidCallee)> = results
         .iter()

@@ -1,4 +1,5 @@
-//! Names of PE32 i386 import thunks (semantic row 84, tester report H6).
+//! Names of PE32 i386 import thunks (semantic row 84, as upstream numbers it, tester
+//! report H6).
 //!
 //! A 32-bit Windows linker (MinGW's `ld`, and MSVC for a function declared
 //! without `__declspec(dllimport)`) calls an import through a thunk: a
@@ -150,6 +151,9 @@ impl CalleeSource for Pe32ImportThunks<'_> {
         })
     }
 
+    fn declared_start(&self, address: u64) -> bool {
+        self.inner.declared_start(address)
+    }
     fn called_start(&self, address: u64, mode: crate::arm32::ArmMode) -> bool {
         self.inner.called_start(address, mode)
     }
@@ -288,6 +292,60 @@ impl CalleeSource for Pe32ImportThunks<'_> {
     fn resource_note(&self, query: u64) -> Option<String> {
         self.inner.resource_note(query)
     }
+
+    // The callee answers, which the inner source gives as before.
+    fn callee_arity(
+        &self,
+        address: u64,
+        convention: CallConvention,
+    ) -> Option<super::callee_reads::CalleeArity> {
+        self.inner.callee_arity(address, convention)
+    }
+
+    fn shown_arity(
+        &self,
+        address: u64,
+        convention: CallConvention,
+    ) -> Option<super::callee_reads::CalleeArity> {
+        self.inner.shown_arity(address, convention)
+    }
+
+    fn strict_shown_arity(
+        &self,
+        address: u64,
+        convention: CallConvention,
+    ) -> Option<super::callee_reads::CalleeArity> {
+        self.inner.strict_shown_arity(address, convention)
+    }
+
+    fn input_arity(
+        &self,
+        address: u64,
+        convention: CallConvention,
+    ) -> Option<super::callee_reads::CalleeArity> {
+        self.inner.input_arity(address, convention)
+    }
+
+    fn local_plt_target(&self, address: u64) -> Option<u64> {
+        self.inner.local_plt_target(address)
+    }
+
+    fn is_import_stub(&self, address: u64) -> bool {
+        self.inner.is_import_stub(address)
+    }
+
+    fn callee_preserved(
+        &self,
+        address: u64,
+        abi: crate::callee_effects::PreservedAbi,
+        wanted: u64,
+    ) -> u64 {
+        self.inner.callee_preserved(address, abi, wanted)
+    }
+
+    fn slot_local_target(&self, slot: u64) -> Option<u64> {
+        self.inner.slot_local_target(slot)
+    }
 }
 
 #[cfg(test)]
@@ -335,12 +393,12 @@ mod tests {
     }
 
     #[test]
-    fn only_row_84_names_a_pe32_thunk_with_its_import_and_prototype() {
+    fn only_row_86_names_a_pe32_thunk_with_its_import_and_prototype() {
         let row = super::super::profile::pe_i386_import_thunks();
         assert!(Pe32ImportThunks::for_profile(row, &Thunks).is_some());
         for earlier in [
             super::super::profile::i386_abi(),
-            super::super::profile::system_float_values(),
+            super::super::profile::x86_avx512_x87(),
             super::super::profile::native(),
         ] {
             assert!(Pe32ImportThunks::for_profile(earlier, &Thunks).is_none());
