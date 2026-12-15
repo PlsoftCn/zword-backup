@@ -15,7 +15,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use axum::{
     extract::{Request, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -642,19 +642,298 @@ pub(crate) fn same_secret(expected: &[u8], given: &[u8]) -> bool {
         == 0
 }
 
+const CORS_ALLOW_METHODS: &str = "GET, POST, DELETE, OPTIONS";
+const CORS_ALLOW_HEADERS: &str =
+    "authorization, content-type, accept, cache-control, mcp-session-id, mcp-protocol-version, last-event-id";
+const CORS_EXPOSE_HEADERS: &str = "Mcp-Session-Id, Mcp-Protocol-Version";
+const CORS_MAX_AGE: &str = "600";
+
+/// CORS policy for the HTTP transport (`--cors`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct CorsPolicy {
+    allow_all: bool,
+    origins: Vec<String>,
+}
+
+impl CorsPolicy {
+    /// Resolve `--cors` entries against the bound loopback socket address.
+    pub(crate) fn resolve(raw: &[String], bound: SocketAddr) -> Result<Self> {
+        let mut policy = Self::default();
+        for entry in raw {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                bail!("--cors origin cannot be empty");
+            }
+            if entry.eq_ignore_ascii_case("auto") || entry.eq_ignore_ascii_case("auto:*") {
+                for origin in auto_cors_origins(bound, Some("*")) {
+                    policy.push_unique(origin);
+                }
+            } else if let Some(port_spec) = entry
+                .strip_prefix("auto:")
+                .or_else(|| entry.strip_prefix("AUTO:"))
+            {
+                let port = resolve_auto_port(port_spec, entry)?;
+                for origin in auto_cors_origins(bound, Some(&port.to_string())) {
+                    policy.push_unique(origin);
+                }
+            } else if entry == "*" {
+                policy.allow_all = true;
+            } else {
+                validate_cors_origin(entry)?;
+                policy.push_unique(entry.to_owned());
+            }
+        }
+        Ok(policy)
+    }
+
+    fn push_unique(&mut self, origin: String) {
+        if !self
+            .origins
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&origin))
+        {
+            self.origins.push(origin);
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.allow_all || !self.origins.is_empty()
+    }
+
+    /// The `Access-Control-Allow-Origin` header value if `origin` is permitted.
+    pub(crate) fn allow_origin_header(&self, origin: &str) -> Option<HeaderValue> {
+        if self.allow_all {
+            return (!origin.is_empty()).then(|| HeaderValue::from_static("*"));
+        }
+        if self
+            .origins
+            .iter()
+            .any(|pattern| origin_matches_pattern(origin, pattern))
+        {
+            HeaderValue::from_str(origin).ok()
+        } else {
+            None
+        }
+    }
+
+    /// Origins to pass to `rmcp::StreamableHttpServerConfig::with_allowed_origins`,
+    /// or `None` when `--cors *` disables `rmcp`'s own origin allowlist.
+    pub(crate) fn rmcp_allowed_origins(&self, bound: SocketAddr) -> Option<Vec<String>> {
+        if self.allow_all {
+            None
+        } else if self.origins.is_empty() {
+            Some(Vec::new())
+        } else {
+            let mut origins = self.origins.clone();
+            let port = bound.port();
+            origins.push(format!("http://localhost:{port}"));
+            match bound.ip() {
+                std::net::IpAddr::V4(ip) => origins.push(format!("http://{ip}:{port}")),
+                std::net::IpAddr::V6(ip) => origins.push(format!("http://[{ip}]:{port}")),
+            }
+            Some(origins)
+        }
+    }
+
+    /// Human-readable summary for start-up notes.
+    pub(crate) fn summary(&self) -> Option<String> {
+        if self.allow_all {
+            Some("*".to_owned())
+        } else if self.origins.is_empty() {
+            None
+        } else {
+            Some(self.origins.join(", "))
+        }
+    }
+}
+
+fn resolve_auto_port(spec: &str, entry: &str) -> Result<u16> {
+    if spec.is_empty() || spec.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        bail!("--cors origin {entry:?} has an invalid port or service name");
+    }
+    if let Ok(port) = spec.parse::<u16>() {
+        ensure!(port != 0, "--cors origin {entry:?}: port 0 is not valid");
+        return Ok(port);
+    }
+    if spec.bytes().all(|b| b.is_ascii_digit()) {
+        bail!("--cors origin {entry:?}: port {spec:?} is out of range");
+    }
+    lookup_service_port(spec)
+        .with_context(|| format!("--cors origin {entry:?}: unknown service or port {spec:?}"))
+}
+
+fn lookup_service_port(name: &str) -> Option<u16> {
+    #[cfg(unix)]
+    let path = Path::new("/etc/services");
+    #[cfg(windows)]
+    let path = std::env::var_os("SystemRoot")
+        .map(|root| PathBuf::from(root).join(r"System32\drivers\etc\services"))
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\drivers\etc\services"));
+    if let Ok(contents) = std::fs::read_to_string(path) {
+        for line in contents.lines() {
+            let line = line.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            let mut fields = line.split_whitespace();
+            let (Some(service), Some(port_proto)) = (fields.next(), fields.next()) else {
+                continue;
+            };
+            let Some((port_str, proto)) = port_proto.split_once('/') else {
+                continue;
+            };
+            if !proto.eq_ignore_ascii_case("tcp") {
+                continue;
+            }
+            let Ok(port) = port_str.parse::<u16>() else {
+                continue;
+            };
+            if port != 0 && (service == name || fields.any(|alias| alias == name)) {
+                return Some(port);
+            }
+        }
+    }
+    match name {
+        "http" => Some(80),
+        "https" => Some(443),
+        _ => None,
+    }
+}
+
+fn auto_cors_origins(bound: SocketAddr, port: Option<&str>) -> Vec<String> {
+    let port = port.unwrap_or("*");
+    let mut origins = vec![
+        format!("http://localhost:{port}"),
+        format!("http://127.0.0.1:{port}"),
+        format!("http://[::1]:{port}"),
+    ];
+    let bound_origin = match bound.ip() {
+        std::net::IpAddr::V4(ip) => format!("http://{ip}:{port}"),
+        std::net::IpAddr::V6(ip) => format!("http://[{ip}]:{port}"),
+    };
+    if !origins.iter().any(|o| o.eq_ignore_ascii_case(&bound_origin)) {
+        origins.push(bound_origin);
+    }
+    origins
+}
+
+fn validate_cors_origin(entry: &str) -> Result<()> {
+    let Some((scheme, authority)) = entry.split_once("://") else {
+        bail!("--cors origin {entry:?} must be `auto`, `*`, or `http(s)://host[:port]`");
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        bail!("--cors origin {entry:?} must use http:// or https://");
+    }
+    if authority.is_empty()
+        || authority.contains(['/', '?', '#'])
+        || entry.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        bail!("--cors origin {entry:?} must not contain a path, query, fragment, or whitespace");
+    }
+    let Some((host, port)) = split_origin_authority(authority) else {
+        bail!("--cors origin {entry:?} has an invalid host or port");
+    };
+    if host.is_empty() {
+        bail!("--cors origin {entry:?} is missing a host");
+    }
+    if let Some(port) = port
+        && port != "*"
+        && (port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()))
+    {
+        bail!("--cors origin {entry:?} has an invalid port {port:?}");
+    }
+    HeaderValue::from_str(entry)
+        .with_context(|| format!("--cors origin {entry:?} is not a valid HTTP header value"))?;
+    Ok(())
+}
+
+fn split_origin_authority(authority: &str) -> Option<(&str, Option<&str>)> {
+    if authority.starts_with('[') {
+        let end = authority.find(']')?;
+        let host = &authority[..=end];
+        let rest = &authority[end + 1..];
+        if rest.is_empty() {
+            Some((host, None))
+        } else {
+            rest.strip_prefix(':').map(|port| (host, Some(port)))
+        }
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        Some((host, Some(port)))
+    } else {
+        Some((authority, None))
+    }
+}
+
+fn effective_port<'a>(scheme: &str, port: Option<&'a str>) -> Option<&'a str> {
+    match port {
+        Some(p) => Some(p),
+        None if scheme.eq_ignore_ascii_case("http") => Some("80"),
+        None if scheme.eq_ignore_ascii_case("https") => Some("443"),
+        None => None,
+    }
+}
+
+fn origin_matches_pattern(origin: &str, pattern: &str) -> bool {
+    let Some((p_scheme, p_auth)) = pattern.split_once("://") else {
+        return false;
+    };
+    let Some((o_scheme, o_auth)) = origin.split_once("://") else {
+        return false;
+    };
+    if !p_scheme.eq_ignore_ascii_case(o_scheme) {
+        return false;
+    }
+    let Some((p_host, p_port)) = split_origin_authority(p_auth) else {
+        return false;
+    };
+    let Some((o_host, o_port)) = split_origin_authority(o_auth) else {
+        return false;
+    };
+    if !p_host.eq_ignore_ascii_case(o_host) {
+        return false;
+    }
+    if p_port == Some("*") {
+        o_port.is_none_or(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    } else {
+        effective_port(p_scheme, p_port) == effective_port(o_scheme, o_port)
+    }
+}
+
+enum RequestDecision {
+    Allow {
+        cors_origin: Option<HeaderValue>,
+    },
+    Preflight {
+        cors_origin: HeaderValue,
+    },
+    Refuse {
+        status: StatusCode,
+        message: &'static str,
+        cors_origin: Option<HeaderValue>,
+    },
+}
+
 /// The checks every request of the HTTP transport passes before it reaches
 /// the MCP service.
 pub(crate) struct HttpGuard {
     token: String,
     /// `host:port` forms a client may address this server by.
     hosts: Vec<String>,
+    /// Optional CORS allowlist configured by `--cors`.
+    cors: CorsPolicy,
     /// Units of `BODY_BUDGET_UNIT` bytes that request bodies may occupy at
     /// once; see `BODY_BUDGET_BYTES`.
     body_budget: Arc<Semaphore>,
 }
 
 impl HttpGuard {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(token: String, bound: SocketAddr) -> Self {
+        Self::with_cors(token, bound, CorsPolicy::default())
+    }
+
+    pub(crate) fn with_cors(token: String, bound: SocketAddr, cors: CorsPolicy) -> Self {
         let port = bound.port();
         let mut hosts = vec![format!("localhost:{port}")];
         match bound.ip() {
@@ -664,6 +943,7 @@ impl HttpGuard {
         Self {
             token,
             hosts,
+            cors,
             body_budget: Arc::new(Semaphore::new(BODY_BUDGET_BYTES / BODY_BUDGET_UNIT)),
         }
     }
@@ -673,22 +953,39 @@ impl HttpGuard {
     /// `Host` must name this server's loopback address and port, which a
     /// page that rebinds its own name to 127.0.0.1 cannot do. A request
     /// with an `Origin` comes from a browser page: it is refused unless the
-    /// origin is this server itself, and so is one a browser marks as
-    /// cross-site. Then the bearer token is required.
+    /// origin is this server itself or allowed by `--cors`, and so is one a
+    /// browser marks as cross-site (unless allowed by `--cors`). Then the
+    /// bearer token is required.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn refusal(
         &self,
         headers: &HeaderMap,
         authority: Option<&str>,
     ) -> Option<(StatusCode, &'static str)> {
+        match self.check_request(&Method::POST, headers, authority) {
+            RequestDecision::Allow { .. } | RequestDecision::Preflight { .. } => None,
+            RequestDecision::Refuse {
+                status, message, ..
+            } => Some((status, message)),
+        }
+    }
+
+    fn check_request(
+        &self,
+        method: &Method,
+        headers: &HeaderMap,
+        authority: Option<&str>,
+    ) -> RequestDecision {
         let text = |name: header::HeaderName| headers.get(name).map(|value| value.to_str());
         let host = match (text(header::HOST), authority) {
             (Some(Ok(host)), _) => host,
             (None, Some(authority)) => authority,
             _ => {
-                return Some((
-                    StatusCode::FORBIDDEN,
-                    "a Host header naming this server is required",
-                ));
+                return RequestDecision::Refuse {
+                    status: StatusCode::FORBIDDEN,
+                    message: "a Host header naming this server is required",
+                    cors_origin: None,
+                };
             }
         };
         if headers.get_all(header::HOST).iter().count() > 1
@@ -697,42 +994,59 @@ impl HttpGuard {
                 .iter()
                 .any(|allowed| allowed.eq_ignore_ascii_case(host))
         {
-            return Some((
-                StatusCode::FORBIDDEN,
-                "the Host header does not name this server's loopback address and port",
-            ));
+            return RequestDecision::Refuse {
+                status: StatusCode::FORBIDDEN,
+                message: "the Host header does not name this server's loopback address and port",
+                cors_origin: None,
+            };
         }
-        match text(header::ORIGIN) {
-            None => {}
+        let origin_header = text(header::ORIGIN);
+        let cors_origin = match origin_header {
+            Some(Ok(origin)) => self.cors.allow_origin_header(origin),
+            _ => None,
+        };
+        let is_same_server_origin = matches!(
+            origin_header,
             Some(Ok(origin))
                 if origin.strip_prefix("http://").is_some_and(|origin| {
                     self.hosts
                         .iter()
                         .any(|allowed| allowed.eq_ignore_ascii_case(origin))
-                }) => {}
-            Some(_) => {
-                return Some((
-                    StatusCode::FORBIDDEN,
-                    "requests from a web page (an Origin other than this server) are refused",
-                ));
-            }
+                })
+        );
+        if origin_header.is_some() && !is_same_server_origin && cors_origin.is_none() {
+            return RequestDecision::Refuse {
+                status: StatusCode::FORBIDDEN,
+                message: "requests from a web page (an Origin other than this server) are refused",
+                cors_origin: None,
+            };
         }
-        if let Some(site) = headers.get("sec-fetch-site")
+        if cors_origin.is_none()
+            && let Some(site) = headers.get("sec-fetch-site")
             && !matches!(site.as_bytes(), b"same-origin" | b"none")
         {
-            return Some((
-                StatusCode::FORBIDDEN,
-                "cross-site browser requests are refused",
-            ));
+            return RequestDecision::Refuse {
+                status: StatusCode::FORBIDDEN,
+                message: "cross-site browser requests are refused",
+                cors_origin: None,
+            };
+        }
+        if *method == Method::OPTIONS
+            && let Some(allow_origin) = cors_origin
+        {
+            return RequestDecision::Preflight {
+                cors_origin: allow_origin,
+            };
         }
         let mut authorizations = headers.get_all(header::AUTHORIZATION).iter();
         let given = match (authorizations.next(), authorizations.next()) {
             (Some(value), None) => value.as_bytes(),
             _ => {
-                return Some((
-                    StatusCode::UNAUTHORIZED,
-                    "send the server's token as Authorization: Bearer TOKEN",
-                ));
+                return RequestDecision::Refuse {
+                    status: StatusCode::UNAUTHORIZED,
+                    message: "send the server's token as Authorization: Bearer TOKEN",
+                    cors_origin,
+                };
             }
         };
         let scheme = given
@@ -741,12 +1055,13 @@ impl HttpGuard {
         // Compare even when the scheme is wrong, so the time is the same.
         let token = given.get(7..).unwrap_or_default();
         if !(same_secret(self.token.as_bytes(), token) & scheme) {
-            return Some((
-                StatusCode::UNAUTHORIZED,
-                "send the server's token as Authorization: Bearer TOKEN",
-            ));
+            return RequestDecision::Refuse {
+                status: StatusCode::UNAUTHORIZED,
+                message: "send the server's token as Authorization: Bearer TOKEN",
+                cors_origin,
+            };
         }
-        None
+        RequestDecision::Allow { cors_origin }
     }
 }
 
@@ -757,6 +1072,42 @@ pub(crate) async fn guard(
     next: Next,
 ) -> Response {
     guard_with_timeout(guard, request, next, BODY_READ_TIMEOUT, MAX_HTTP_BODY_BYTES).await
+}
+
+fn attach_cors_headers(response: &mut Response, allow_origin: &HeaderValue, expose: bool) {
+    let headers = response.headers_mut();
+    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin.clone());
+    if allow_origin.as_bytes() != b"*" {
+        headers.append(header::VARY, HeaderValue::from_static("Origin"));
+    }
+    if expose {
+        headers.insert(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            HeaderValue::from_static(CORS_EXPOSE_HEADERS),
+        );
+    }
+}
+
+fn preflight_response(allow_origin: HeaderValue) -> Response {
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, allow_origin.clone());
+    if allow_origin.as_bytes() != b"*" {
+        headers.append(header::VARY, HeaderValue::from_static("Origin"));
+    }
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static(CORS_ALLOW_METHODS),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static(CORS_ALLOW_HEADERS),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_MAX_AGE,
+        HeaderValue::from_static(CORS_MAX_AGE),
+    );
+    response
 }
 
 async fn guard_with_timeout(
@@ -770,20 +1121,41 @@ async fn guard_with_timeout(
         .uri()
         .authority()
         .map(|authority| authority.as_str().to_owned());
-    if let Some(refusal) = guard.refusal(request.headers(), authority.as_deref()) {
-        // Read what is left of a refused request (at most REFUSAL_DRAIN_BYTES,
-        // for at most a second) before answering. The answer closes the
-        // connection; closing with unread bytes makes the kernel reset it,
-        // and on macOS the reset can discard the answer before the client
-        // reads it, so the client would never see its 401 or 403.
-        let (_, body) = request.into_parts();
-        let _ = tokio::time::timeout(
-            REFUSAL_DRAIN_TIMEOUT,
-            axum::body::to_bytes(body, REFUSAL_DRAIN_BYTES),
-        )
-        .await;
-        return refusal_response(refusal);
-    }
+    let cors_origin = match guard.check_request(request.method(), request.headers(), authority.as_deref())
+    {
+        RequestDecision::Allow { cors_origin } => cors_origin,
+        RequestDecision::Preflight { cors_origin } => {
+            let (_, body) = request.into_parts();
+            let _ = tokio::time::timeout(
+                REFUSAL_DRAIN_TIMEOUT,
+                axum::body::to_bytes(body, REFUSAL_DRAIN_BYTES),
+            )
+            .await;
+            return preflight_response(cors_origin);
+        }
+        RequestDecision::Refuse {
+            status,
+            message,
+            cors_origin,
+        } => {
+            // Read what is left of a refused request (at most REFUSAL_DRAIN_BYTES,
+            // for at most a second) before answering. The answer closes the
+            // connection; closing with unread bytes makes the kernel reset it,
+            // and on macOS the reset can discard the answer before the client
+            // reads it, so the client would never see its 401 or 403.
+            let (_, body) = request.into_parts();
+            let _ = tokio::time::timeout(
+                REFUSAL_DRAIN_TIMEOUT,
+                axum::body::to_bytes(body, REFUSAL_DRAIN_BYTES),
+            )
+            .await;
+            let mut response = refusal_response((status, message));
+            if let Some(allow_origin) = cors_origin {
+                attach_cors_headers(&mut response, &allow_origin, false);
+            }
+            return response;
+        }
+    };
     let declared = declared_body_bytes(request.headers());
     let framed = has_body_framing(request.headers());
     // The declared length is checked before the body is dispatched, so a
@@ -834,8 +1206,13 @@ async fn guard_with_timeout(
                     .into_response();
             }
         };
-    next.run(Request::from_parts(parts, axum::body::Body::from(bytes)))
-        .await
+    let mut response = next
+        .run(Request::from_parts(parts, axum::body::Body::from(bytes)))
+        .await;
+    if let Some(allow_origin) = cors_origin {
+        attach_cors_headers(&mut response, &allow_origin, true);
+    }
+    response
 }
 
 /// The body length a request declares, if it states exactly one numeric
@@ -1568,6 +1945,105 @@ mod tests {
         assert!(check_token(&token).is_ok());
         assert!(check_token("short").is_err());
         assert!(check_token(&format!("{} {}", "a".repeat(20), "b".repeat(20))).is_err());
+    }
+
+    #[test]
+    fn cors_policy_resolves_auto_and_explicit_origins() {
+        let bound: SocketAddr = "127.0.0.1:8765".parse().unwrap();
+        let auto = CorsPolicy::resolve(&["auto".to_owned()], bound).unwrap();
+        assert!(auto.is_enabled());
+        assert_eq!(
+            auto.allow_origin_header("http://localhost:8765").unwrap(),
+            "http://localhost:8765"
+        );
+        assert_eq!(
+            auto.allow_origin_header("http://127.0.0.1:8765").unwrap(),
+            "http://127.0.0.1:8765"
+        );
+        assert_eq!(
+            auto.allow_origin_header("http://[::1]:8765").unwrap(),
+            "http://[::1]:8765"
+        );
+        // `auto` allows any port on the loopback interfaces, but not HTTPS or other hosts.
+        assert!(auto.allow_origin_header("http://localhost:9999").is_some());
+        assert!(auto.allow_origin_header("http://localhost:18200").is_some());
+        assert!(auto.allow_origin_header("https://localhost:8765").is_none());
+        assert!(auto.allow_origin_header("https://attacker.example").is_none());
+
+        // `auto:*` is accepted as an alias for `auto`.
+        let auto_any = CorsPolicy::resolve(&["auto:*".to_owned()], bound).unwrap();
+        assert_eq!(auto_any, auto);
+
+        // `auto:PORT` accepts a numeric port or service name lookup.
+        let auto_port = CorsPolicy::resolve(&["auto:18200".to_owned()], bound).unwrap();
+        assert!(auto_port.allow_origin_header("http://localhost:18200").is_some());
+        assert!(auto_port.allow_origin_header("http://127.0.0.1:18200").is_some());
+        assert!(auto_port.allow_origin_header("http://[::1]:18200").is_some());
+        assert!(auto_port.allow_origin_header("http://localhost:9999").is_none());
+
+        let auto_http = CorsPolicy::resolve(&["auto:http".to_owned()], bound).unwrap();
+        assert!(auto_http.allow_origin_header("http://localhost:80").is_some());
+        assert!(auto_http.allow_origin_header("http://localhost").is_some());
+        assert!(auto_http.allow_origin_header("http://localhost:8080").is_none());
+
+        assert!(CorsPolicy::resolve(&["auto:0".to_owned()], bound).is_err());
+        assert!(CorsPolicy::resolve(&["auto:99999".to_owned()], bound).is_err());
+        assert!(CorsPolicy::resolve(&["auto:no_such_service_xyz".to_owned()], bound).is_err());
+
+        // Explicit origins, port wildcards, and default port matching.
+        let explicit = CorsPolicy::resolve(
+            &[
+                "https://app.example.com".to_owned(),
+                "http://localhost:*".to_owned(),
+            ],
+            bound,
+        )
+        .unwrap();
+        assert!(
+            explicit
+                .allow_origin_header("https://app.example.com:443")
+                .is_some()
+        );
+        assert!(explicit.allow_origin_header("http://localhost:5173").is_some());
+        assert!(explicit.allow_origin_header("http://127.0.0.1:5173").is_none());
+
+        // Invalid entries are rejected.
+        assert!(CorsPolicy::resolve(&["".to_owned()], bound).is_err());
+        assert!(CorsPolicy::resolve(&["https://app.example.com/path".to_owned()], bound).is_err());
+        assert!(CorsPolicy::resolve(&["ftp://app.example.com".to_owned()], bound).is_err());
+        assert!(CorsPolicy::resolve(&["http://localhost:abc".to_owned()], bound).is_err());
+
+        // HttpGuard with CorsPolicy allows cross-site requests from allowed CORS origins
+        // while still requiring Host and Bearer token.
+        let token = generate_token().unwrap();
+        let bearer = format!("Bearer {token}");
+        let guard = HttpGuard::with_cors(token, bound, auto);
+        assert_eq!(
+            guard.refusal(
+                &headers(&[
+                    ("host", "127.0.0.1:8765"),
+                    ("origin", "http://localhost:8765"),
+                    ("sec-fetch-site", "cross-site"),
+                    ("authorization", &bearer),
+                ]),
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            guard
+                .refusal(
+                    &headers(&[
+                        ("host", "127.0.0.1:8765"),
+                        ("origin", "https://attacker.example"),
+                        ("sec-fetch-site", "cross-site"),
+                        ("authorization", &bearer),
+                    ]),
+                    None
+                )
+                .map(|(s, _)| s),
+            Some(StatusCode::FORBIDDEN)
+        );
     }
 
     /// TP-L1: a client that sends its headers a line at a time is cut off at

@@ -833,6 +833,20 @@ struct Cli {
     #[arg(long, requires = "listen")]
     http_token_file: Option<PathBuf>,
 
+    /// Allow browser CORS requests to the HTTP transport from these origins.
+    /// Repeat or separate with commas. Pass `auto` (or `auto:*`) to allow
+    /// `localhost`, `127.0.0.1` and `[::1]` on any port, `auto:PORT` (port
+    /// number or service name) for a specific port on those loopback hosts,
+    /// `*` to allow any origin, or an explicit `http(s)://host[:port]` origin
+    /// (port `:*` matches any port). Requires `--listen`.
+    #[arg(
+        long = "cors",
+        requires = "listen",
+        value_name = "ORIGIN",
+        value_delimiter = ','
+    )]
+    cors: Vec<String>,
+
     /// Disable the owner-local session registry and attach channel in stdio mode.
     /// Debugger access or a patch output directory always disables attachment.
     /// ZWORD_MCP_NO_LOCAL_SESSION=1 does the same.
@@ -15957,7 +15971,13 @@ async fn serve(cli: Cli, worker: Option<Vec<String>>) -> Result<()> {
         let (token, generated) = security::http_token(cli.http_token_file.as_deref())?;
         let listener = tokio::net::TcpListener::bind(address).await?;
         let bound = listener.local_addr()?;
+        // Resolved per bound listener so future multi-`--listen` support can
+        // pair each listener with its own CORS policy or resolve `auto` per port.
+        let cors = security::CorsPolicy::resolve(&cli.cors, bound)?;
         eprintln!("Listening at http://{bound}/mcp");
+        if let Some(summary) = cors.summary() {
+            eprintln!("zword-mcp: CORS enabled for {summary}");
+        }
         for note in &notes {
             eprintln!("{note}");
         }
@@ -15969,7 +15989,7 @@ async fn serve(cli: Cli, worker: Option<Vec<String>>) -> Result<()> {
         } else {
             eprintln!("zword-mcp: requests need the configured bearer token");
         }
-        let (router, stop) = http_router(zword, bound, token);
+        let (router, stop) = http_router(zword, bound, token, cors);
         axum::serve(security::LimitedListener::new(listener), router)
             .with_graceful_shutdown(async move {
                 let _ = tokio::signal::ctrl_c().await;
@@ -16036,14 +16056,20 @@ fn http_router(
     zword: Zword,
     bound: SocketAddr,
     token: String,
+    cors: security::CorsPolicy,
 ) -> (axum::Router, impl FnOnce() + Send + 'static) {
-    let guard = security::HttpGuard::new(token, bound);
+    let rmcp_origins = cors.rmcp_allowed_origins(bound);
+    let guard = security::HttpGuard::with_cors(token, bound, cors);
     let config = StreamableHttpServerConfig::default()
         .with_allowed_hosts([bound.ip().to_string(), "localhost".to_owned()])
-        .enforce_origin_validation()
         .with_legacy_session_mode(false)
         .with_json_response(true)
         .with_max_request_body_bytes(REQUEST_BODY_BYTES);
+    let config = match rmcp_origins {
+        Some(origins) if origins.is_empty() => config.enforce_origin_validation(),
+        Some(origins) => config.with_allowed_origins(origins),
+        None => config.disable_allowed_origins(),
+    };
     let cancellation = config.cancellation_token.clone();
     let service = StreamableHttpService::new(
         move || Ok(zword.for_request()),
@@ -26946,7 +26972,12 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let bound = listener.local_addr()?;
         let token = security::generate_token()?;
-        let (router, stop) = http_router(test_service(), bound, token.clone());
+        let (router, stop) = http_router(
+            test_service(),
+            bound,
+            token.clone(),
+            security::CorsPolicy::default(),
+        );
         let server = tokio::spawn(async move {
             let _ = axum::serve(security::LimitedListener::new(listener), router).await;
         });
@@ -27009,6 +27040,191 @@ mod tests {
         assert_eq!(post(vec![host, bearer]).await?, 200);
         stop();
         server.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn cli_parses_cors_option() -> Result<()> {
+        assert!(Cli::try_parse_from(["zword-mcp", "--cors", "auto"]).is_err());
+        let auto = Cli::try_parse_from(["zword-mcp", "--listen", "127.0.0.1:0", "--cors=auto"])?;
+        assert_eq!(auto.cors, vec!["auto"]);
+        let multi = Cli::try_parse_from([
+            "zword-mcp",
+            "--listen",
+            "127.0.0.1:8765",
+            "--cors",
+            "auto,https://app.example.com",
+            "--cors",
+            "http://localhost:5173",
+        ])?;
+        assert_eq!(
+            multi.cors,
+            vec![
+                "auto",
+                "https://app.example.com",
+                "http://localhost:5173"
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_http_transport_supports_cors_auto_and_explicit_origins() -> Result<()> {
+        let send_http = |bound: SocketAddr, method: &str, headers: Vec<(String, String)>, body: &str| {
+            let method = method.to_owned();
+            let body = body.to_owned();
+            tokio::task::spawn_blocking(move || -> (u16, String) {
+                use std::io::Write as _;
+                let mut stream = std::net::TcpStream::connect(bound).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(30)))
+                    .unwrap();
+                let mut request = format!(
+                    "{method} /mcp HTTP/1.1\r\nConnection: close\r\nContent-Length: {}\r\n",
+                    body.len()
+                );
+                for (name, value) in &headers {
+                    request.push_str(&format!("{name}: {value}\r\n"));
+                }
+                request.push_str("\r\n");
+                request.push_str(&body);
+                stream.write_all(request.as_bytes()).unwrap();
+                let mut raw = Vec::new();
+                let _ = stream.read_to_end(&mut raw);
+                let text = String::from_utf8_lossy(&raw).into_owned();
+                let status = text
+                    .split(' ')
+                    .nth(1)
+                    .and_then(|code| code.parse().ok())
+                    .expect("an HTTP status line");
+                (status, text)
+            })
+        };
+
+        let init_body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#;
+        let pair = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+
+        // --cors=auto resolves to localhost, 127.0.0.1, [::1] on the bound port only.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let bound = listener.local_addr()?;
+        let token = security::generate_token()?;
+        let cors = security::CorsPolicy::resolve(&["auto".to_owned()], bound)?;
+        let (router, stop) = http_router(test_service(), bound, token.clone(), cors);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(security::LimitedListener::new(listener), router).await;
+        });
+
+        let host = pair("Host", &bound.to_string());
+        let bearer = pair("Authorization", &format!("Bearer {token}"));
+        let localhost_origin = format!("http://localhost:{}", bound.port());
+
+        // Preflight OPTIONS without Authorization succeeds with 204 and CORS headers.
+        let (status, raw) = send_http(
+            bound,
+            "OPTIONS",
+            vec![
+                host.clone(),
+                pair("Origin", &localhost_origin),
+                pair("Sec-Fetch-Site", "cross-site"),
+                pair("Access-Control-Request-Method", "POST"),
+                pair("Access-Control-Request-Headers", "authorization, content-type"),
+            ],
+            "",
+        )
+        .await?;
+        assert_eq!(status, 204, "{raw}");
+        let lower = raw.to_ascii_lowercase();
+        assert!(lower.contains(&format!("access-control-allow-origin: {localhost_origin}")));
+        assert!(lower.contains("access-control-allow-headers: authorization"));
+        assert!(lower.contains("vary: origin"));
+
+        // Actual POST from http://localhost:<port> to 127.0.0.1:<port> succeeds.
+        let (status, raw) = send_http(
+            bound,
+            "POST",
+            vec![
+                host.clone(),
+                bearer.clone(),
+                pair("Origin", &localhost_origin),
+                pair("Sec-Fetch-Site", "cross-site"),
+                pair("Content-Type", "application/json"),
+                pair("Accept", "application/json, text/event-stream"),
+            ],
+            init_body,
+        )
+        .await?;
+        assert_eq!(status, 200, "{raw}");
+        let lower = raw.to_ascii_lowercase();
+        assert!(lower.contains(&format!("access-control-allow-origin: {localhost_origin}")));
+        assert!(lower.contains("access-control-expose-headers: mcp-session-id"));
+
+        // Another port on localhost (e.g. a local web UI) is allowed with --cors=auto.
+        let (status, raw) = send_http(
+            bound,
+            "POST",
+            vec![
+                host.clone(),
+                bearer.clone(),
+                pair("Origin", "http://localhost:18200"),
+                pair("Sec-Fetch-Site", "cross-site"),
+                pair("Content-Type", "application/json"),
+                pair("Accept", "application/json, text/event-stream"),
+            ],
+            init_body,
+        )
+        .await?;
+        assert_eq!(status, 200, "{raw}");
+        assert!(
+            raw.to_ascii_lowercase()
+                .contains("access-control-allow-origin: http://localhost:18200")
+        );
+
+        // Non-loopback origins are still rejected with --cors=auto.
+        let (status, _) = send_http(
+            bound,
+            "POST",
+            vec![
+                host.clone(),
+                bearer.clone(),
+                pair("Origin", "https://attacker.example"),
+                pair("Content-Type", "application/json"),
+                pair("Accept", "application/json, text/event-stream"),
+            ],
+            init_body,
+        )
+        .await?;
+        assert_eq!(status, 403);
+
+        stop();
+        server.abort();
+
+        // Explicit origin and wildcard `*` also work end-to-end.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let bound = listener.local_addr()?;
+        let cors = security::CorsPolicy::resolve(&["*".to_owned()], bound)?;
+        let (router, stop) = http_router(test_service(), bound, token.clone(), cors);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(security::LimitedListener::new(listener), router).await;
+        });
+        let (status, raw) = send_http(
+            bound,
+            "POST",
+            vec![
+                pair("Host", &bound.to_string()),
+                bearer,
+                pair("Origin", "https://external.example"),
+                pair("Sec-Fetch-Site", "cross-site"),
+                pair("Content-Type", "application/json"),
+                pair("Accept", "application/json, text/event-stream"),
+            ],
+            init_body,
+        )
+        .await?;
+        assert_eq!(status, 200, "{raw}");
+        assert!(raw.to_ascii_lowercase().contains("access-control-allow-origin: *"));
+        stop();
+        server.abort();
+
         Ok(())
     }
 }
