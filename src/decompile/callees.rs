@@ -52,6 +52,8 @@ use super::calls::{self, Callee, CalleeSource, ObjcArcRegister, Prototype};
 use super::darwin_stack_check;
 use super::protos::{self, Family};
 
+mod go_spills;
+
 /// Names the name sources and their rules. A change to either is a new
 /// version, and a new digest. v4 was taken by three separate batch 5
 /// tracks (RTTI vtable names, argument reads, Go names and Mach-O stubs);
@@ -137,6 +139,7 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
     let owners = semantic.has_unwind_owners();
     let pointers = semantic.has_call_pointers();
     let widths = semantic.has_call_widths();
+    let go_inputs = semantic.has_go_inputs();
     if !coverage
         && !evidence
         && !code_addresses
@@ -146,10 +149,11 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
         && !owners
         && !pointers
         && !widths
+        && !go_inputs
     {
         return digest;
     }
-    type Digests = HashMap<(&'static str, [bool; 9]), &'static str>;
+    type Digests = HashMap<(&'static str, [bool; 10]), &'static str>;
     static DIGESTS: OnceLock<Mutex<Digests>> = OnceLock::new();
     let mut digests = DIGESTS
         .get_or_init(Default::default)
@@ -168,6 +172,7 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
                 owners,
                 pointers,
                 widths,
+                go_inputs,
             ],
         ))
         .or_insert_with(|| {
@@ -182,6 +187,7 @@ pub(crate) fn source_digest_for_profile(profile: super::profile::ProfileId) -> &
                 (owners, "\0unwind-branch-owners/v1"),
                 (pointers, "\0call-pointers/v1"),
                 (widths, "\0call-widths/v1"),
+                (go_inputs, "\0go-inputs/v1"),
             ] {
                 if enabled {
                     let mut hasher = Sha256::new();
@@ -721,6 +727,16 @@ struct Entry {
     source: NameSource,
 }
 
+/// Compact per-entry Go input evidence, sorted by address.
+/// Kept outside `Entry` so non-Go images allocate zero bytes for Go recovery.
+#[derive(Debug, Clone, Copy)]
+struct GoInputRow {
+    address: u64,
+    groups: Option<crate::go_pclntab::GoGroups>,
+    proof: Option<go_spills::Proof>,
+    area_words: Option<u8>,
+}
+
 impl Entry {
     fn new(name: &str, raw: &str, library: Option<Box<str>>, source: NameSource) -> Self {
         let mut text = String::with_capacity(name.len() + raw.len());
@@ -853,6 +869,12 @@ pub struct CalleeNames {
     /// The image's constant data (`LiteralSource::read_only_value`). Only
     /// the use-types layer reads it.
     constant_data: ConstantData,
+    /// Per-entry Go ABIInternal input evidence, ascending by address.
+    /// Empty on non-Go images.
+    go_inputs: Box<[GoInputRow]>,
+    /// Sparse Go 1.26 amd64 runtime.panicBounds PCDATA index.
+    /// Absent on non-Go images.
+    go_bounds: Option<Arc<crate::go_pclntab::bounds::Index>>,
 }
 
 /// Bytes of constant data kept per image.
@@ -1932,6 +1954,16 @@ impl std::fmt::Debug for DyldView {
     }
 }
 
+impl CalleeNames {
+    fn go_input(&self, address: u64) -> Option<&GoInputRow> {
+        let index = self
+            .go_inputs
+            .binary_search_by_key(&address, |row| row.address)
+            .ok()?;
+        self.go_inputs.get(index)
+    }
+}
+
 impl CalleeSource for CalleeNames {
     fn arm32_vfp_arguments(&self) -> bool {
         self.arm32_vfp_arguments
@@ -2219,6 +2251,49 @@ impl CalleeSource for CalleeNames {
                 .get(&slot)
                 .and_then(|entry| self.library_prototype(entry)),
         }
+    }
+
+    fn go_empty_inputs(&self, address: u64) -> bool {
+        self.go_input(address)
+            .is_some_and(|row| row.proof == Some(go_spills::Proof::Physical(0)))
+    }
+
+    fn go_spilled_inputs(&self, address: u64) -> Option<u8> {
+        match self.go_input(address)?.proof? {
+            go_spills::Proof::Physical(n) if n != 0 => Some(n),
+            _ => None,
+        }
+    }
+
+    fn go_area_words(&self, address: u64) -> Option<u8> {
+        self.go_input(address)?.area_words
+    }
+
+    fn go_frame(&self, address: u64) -> Option<crate::go_pclntab::GoFrame> {
+        self.go_input(address)?.proof?.frame()
+    }
+
+    fn go_input_groups(&self, address: u64) -> Option<crate::go_pclntab::GoGroups> {
+        let row = self.go_input(address)?;
+        let groups = row.groups?;
+        if groups.restart_only() {
+            let words = match row.proof? {
+                go_spills::Proof::Physical(n) | go_spills::Proof::Frame(n) if n != 0 => {
+                    usize::from(n)
+                }
+                _ => return None,
+            };
+            if words != groups.words() {
+                return None;
+            }
+            // Return the same boundary mask a cold journal read will supply.
+            return crate::go_pclntab::GoGroups::from_mask(u32::from(groups.mask()));
+        }
+        Some(groups)
+    }
+
+    fn go_panic_bounds(&self, pc: u64, target: u64) -> Option<u16> {
+        self.go_bounds.as_ref()?.lookup(pc, target)
     }
 
     fn returns_void(&self, callee: &Callee<'_>) -> bool {
@@ -4716,17 +4791,67 @@ impl Builder {
                 source,
             )
         };
-        // One entry per address, the row kept above with the name made for
-        // it. The maps are sized for their rows, as collecting them was.
+        let go = image
+            .go_call_index()
+            .filter(|index| index.table.layout == crate::go_pclntab::GoPclnLayout::Go120);
+        let amd64 = image.info.architecture == "x86_64";
+        // The names outlive the image and share its read-only bounds index across workers.
+        let go_bounds = go
+            .filter(|_| amd64)
+            .and_then(|index| index.table.bounds.as_ref().map(Arc::clone));
+        let mut records = go.map_or(&[][..], |index| index.table.entries.as_slice());
+        // Built only on Go 1.20+ images; stays empty with zero heap allocation on non-Go images.
+        let mut go_inputs: Vec<GoInputRow> = Vec::new();
         let mut functions = HashMap::with_capacity(self.candidates.len());
-        functions.extend(
-            self.candidates
-                .into_iter()
-                .zip(candidate_names.into_iter().flatten())
-                .map(|((address, source, raw, library), name)| {
-                    (address, entry(raw, name, library, source))
-                }),
-        );
+        for ((address, source, raw, library), name) in self
+            .candidates
+            .into_iter()
+            .zip(candidate_names.into_iter().flatten())
+        {
+            if source == NameSource::GoRuntime
+                && let Some(go) = go
+            {
+                while let Some((function, rest)) = records.split_first()
+                    && function.address < address
+                {
+                    records = rest;
+                }
+                if let Some(function) = records.first().filter(|function| {
+                    function.address == address
+                        && function.name.as_deref() == Some(raw.as_str())
+                        && !raw.ends_with(".abi0")
+                }) {
+                    use go_spills::Proof;
+                    let groups = function.input_groups;
+                    let proof = if function.empty_input_area() {
+                        Some(Proof::Physical(0))
+                    } else if amd64 {
+                        go_spills::count(image, &go.table, function, groups)
+                            .or_else(|| function.stack_pair.map(Proof::Stack))
+                    } else {
+                        None
+                    };
+                    let area_words = if amd64 && function.flag == 0 && function.func_id == 0 {
+                        function
+                            .args_size
+                            .filter(|n| (8..=72).contains(n) && n.is_multiple_of(8))
+                            .and_then(|n| u8::try_from(n / 8).ok())
+                    } else {
+                        None
+                    };
+                    if proof.is_some() || area_words.is_some() || groups.is_some() {
+                        go_inputs.push(GoInputRow {
+                            address,
+                            groups,
+                            proof,
+                            area_words,
+                        });
+                    }
+                }
+            }
+            functions.insert(address, entry(raw, name, library, source));
+        }
+        let go_inputs = go_inputs.into_boxed_slice();
         let mut slots = HashMap::with_capacity(self.slots.len());
         slots.extend(
             self.slots
@@ -4782,6 +4907,8 @@ impl Builder {
             address_book: super::names::AddressBook::default(),
             import_pointers: HashMap::new(),
             constant_data: ConstantData::default(),
+            go_inputs,
+            go_bounds,
         }
     }
 }
@@ -5079,6 +5206,8 @@ pub(crate) struct ProfileParts {
     arc_stubs: OnceLock<bool>,
     /// Whether any slot is the stack check (`any_stack_check_slot`).
     stack_checks: OnceLock<bool>,
+    /// Skip reopening a non-Go image on every pin.
+    go_table: OnceLock<bool>,
     /// The answers the names keep, read only once a part found a fact.
     kept: OnceLock<ProfileCallees>,
 }
@@ -5129,6 +5258,55 @@ pub(crate) fn for_profile<'a>(root: &'a Path, binary_id: &'a str) -> ProfileSour
 }
 
 impl ProfileSource<'_> {
+    fn opened(&self) -> Option<(&Image, CalleeTables<'_>)> {
+        let Self::Parts {
+            root,
+            binary_id,
+            image,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        image
+            .get_or_init(|| {
+                // Opened as `build_stored` opens a binary without a handle.
+                let snapshot = crate::store::open_snapshot(root, binary_id).ok()?;
+                match crate::lookup::open_image(&snapshot, |path| {
+                    crate::native_view::ImageSource::resolve_in_store(root, path)
+                }) {
+                    Ok(crate::lookup::OpenedImage::Image(image)) => Some((snapshot, image)),
+                    _ => None,
+                }
+            })
+            .as_ref()
+            .map(|(snapshot, image)| (&**image, CalleeTables::Stored(root, snapshot)))
+    }
+
+    /// Go answers depend on which names won at each entry. Only build
+    /// those names for images with a table that can supply input evidence.
+    pub(super) fn go_names(&self) -> Option<Arc<CalleeNames>> {
+        let Self::Parts {
+            root,
+            binary_id,
+            parts,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if parts.go_table.get() == Some(&false) {
+            return None;
+        }
+        let (image, _) = self.opened()?;
+        let has_table = parts.go_table.get_or_init(|| {
+            image
+                .go_call_index()
+                .is_some_and(|index| index.table.layout == crate::go_pclntab::GoPclnLayout::Go120)
+        });
+        has_table.then(|| for_binary(root, binary_id, Some(image)))
+    }
+
     /// The kept answers, when the part `found` (which `check` reads) holds
     /// a fact; `None` when it holds none or the image cannot be opened.
     fn kept(
@@ -5136,35 +5314,14 @@ impl ProfileSource<'_> {
         found: impl Fn(&ProfileParts) -> &OnceLock<bool>,
         check: fn(&Image, CalleeTables<'_>) -> bool,
     ) -> Option<&ProfileCallees> {
-        let Self::Parts {
-            root,
-            binary_id,
-            parts,
-            image,
-        } = self
-        else {
+        let Self::Parts { parts, .. } = self else {
             return None;
-        };
-        let opened = || {
-            image
-                .get_or_init(|| {
-                    // Opened as `build_stored` opens a binary without a handle.
-                    let snapshot = crate::store::open_snapshot(root, binary_id).ok()?;
-                    match crate::lookup::open_image(&snapshot, |path| {
-                        crate::native_view::ImageSource::resolve_in_store(root, path)
-                    }) {
-                        Ok(crate::lookup::OpenedImage::Image(image)) => Some((snapshot, image)),
-                        _ => None,
-                    }
-                })
-                .as_ref()
-                .map(|(snapshot, image)| (&**image, CalleeTables::Stored(root, snapshot)))
         };
         let found = found(parts);
         let any = match found.get() {
             Some(&any) => any,
             None => {
-                let (image, tables) = opened()?;
+                let (image, tables) = self.opened()?;
                 let any = check(image, tables);
                 let _ = found.set(any);
                 any
@@ -5174,7 +5331,7 @@ impl ProfileSource<'_> {
             return None;
         }
         if parts.kept.get().is_none() {
-            let (image, tables) = opened()?;
+            let (image, tables) = self.opened()?;
             let _ = parts.kept.set(ProfileCallees::build(image, tables));
         }
         parts.kept.get()

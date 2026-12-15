@@ -3106,6 +3106,26 @@ fn with_named_objects(mut key: ProfileKey) -> ProfileKey {
     key
 }
 
+/// Bit 116 changes the callee answers as well as the semantic key.
+/// Keep the 0.2.3 key available to finish earlier plans.
+fn with_go_inputs(mut key: ProfileKey) -> ProfileKey {
+    let semantic = semantic_profiles::with_go_inputs(semantic_profile_of(Some(&key)));
+    key.semantic_profile = semantic.id;
+    key.callee_sources =
+        Some(crate::decompile::callees::source_digest_for_profile(semantic.id).to_owned());
+    key
+}
+
+fn supports_aarch64_go_inputs(name: &str) -> bool {
+    matches!(
+        name,
+        ELF_AARCH64_LINUX_SYSCALLS_SWEEP_PROFILE
+            | PE_AARCH64_SWEEP_PROFILE
+            | MACHO_BRANCH_PROOFS_SWEEP_PROFILE
+            | MACHO_ARM64E_X1_BRANCH_PROOFS_SWEEP_PROFILE
+    )
+}
+
 fn current_rendering(key: ProfileKey) -> ProfileKey {
     let key = with_arm_operands(with_x64_declarations(with_expressions(key)));
     let key = with_prototype_widths(with_frame_cursors(with_unwind_rows(with_tail_jumps(key))));
@@ -3118,7 +3138,14 @@ fn current_rendering(key: ProfileKey) -> ProfileKey {
     if argument_slot_key(&key.name) {
         key = with_argument_slots(key);
     }
-    with_slot_types(with_named_objects(key))
+    let key = with_slot_types(with_named_objects(key));
+    if semantic_profile_of(Some(&key)).has_x64_call_evidence()
+        || supports_aarch64_go_inputs(&key.name)
+    {
+        with_go_inputs(key)
+    } else {
+        key
+    }
 }
 
 /// The keys with the slot types precede the keys they stand over, and
@@ -3163,8 +3190,18 @@ fn expression_keys(key: &ProfileKey) -> impl Iterator<Item = ProfileKey> + use<>
     let slotted = |newest: Option<ProfileKey>, earlier: &Option<ProfileKey>| {
         newest.or_else(|| earlier.clone()).map(with_slot_types)
     };
+    let objects = pointers.clone().map(with_named_objects);
+    let ordinary_slots = slotted(run_slots.clone(), &Some(ordinary_tailed.clone()));
+    // A name can designate an Intel plan or an ordinary plan. Only the
+    // dedicated AArch64 names select Go inputs on the ordinary path.
+    let go = objects.as_ref().or_else(|| {
+        ordinary_slots
+            .as_ref()
+            .filter(|key| supports_aarch64_go_inputs(&key.name))
+    });
     [
-        pointers.clone().map(with_named_objects),
+        go.cloned().map(with_go_inputs),
+        objects,
         pointers,
         locals,
         widths,
@@ -3175,7 +3212,7 @@ fn expression_keys(key: &ProfileKey) -> impl Iterator<Item = ProfileKey> + use<>
         i386_objects,
         i386,
         leavew_tailed,
-        slotted(run_slots.clone(), &Some(ordinary_tailed.clone())),
+        ordinary_slots,
         run_slots,
         runs,
         Some(ordinary_tailed),
@@ -9527,7 +9564,24 @@ user-definitions
             let typed = (1 << 111) | (1 << 112);
             let slots = 1 << 114;
             let objects = 1 << 115;
-            if key.semantic_profile & locals == typed {
+            if key.semantic_profile & (1 << 116) != 0 {
+                let mut former = key.clone();
+                former.semantic_profile &= !(1 << 116);
+                former.callee_sources = if key.semantic_profile & locals == typed {
+                    // The published AArch64 key kept the expression digest
+                    // through the ARM operand and slot layers.
+                    super::with_expressions(super::newest_key(super::profile(&key.name)))
+                        .callee_sources
+                } else {
+                    let digest = crate::decompile::callees::source_digest_for_profile(
+                        former.semantic_profile,
+                    );
+                    Some(digest.to_owned())
+                };
+                assert!(keys.contains(&former), "{former:?}");
+                assert_ne!(key.callee_sources, former.callee_sources);
+                assert_eq!(*key, super::with_go_inputs(former));
+            } else if key.semantic_profile & locals == typed {
                 // A key of another architecture takes bits 111 and 112
                 // alone, and stands before the same key without them.
                 let mut former = key.clone();
@@ -9667,6 +9721,9 @@ user-definitions
                 }
                 if key.semantic_profile & pointers != 0 {
                     expected = super::with_call_pointers(expected);
+                }
+                if key.semantic_profile & (1 << 116) != 0 {
+                    expected = super::with_go_inputs(expected);
                 }
                 assert_eq!(key, &expected);
                 assert_ne!(
@@ -11619,8 +11676,8 @@ user-definitions
             assert_eq!(current.candidate_count, old.candidate_count);
             assert_ne!(current.sweep_id, old.sweep_id);
             let previous = newest_key(profile(successor));
-            let fresh = with_slot_types(with_tail_jumps(with_arm_operands(with_expressions(
-                previous.clone(),
+            let fresh = with_go_inputs(with_slot_types(with_tail_jumps(with_arm_operands(
+                with_expressions(previous.clone()),
             ))));
             assert_eq!(
                 current.sweep_id,
@@ -12957,6 +13014,9 @@ user-definitions
         assert_eq!(now.semantic_profile, old.semantic_profile | (1 << 76));
         assert_ne!(now.callee_sources, old.callee_sources);
         let keys = detached_semantic_keys(profile(name)).collect::<Vec<_>>();
+        let (go, keys) = keys.split_first().unwrap();
+        assert_eq!(*go, with_go_inputs(keys[0].clone()));
+        assert_ne!(go.callee_sources, keys[0].callee_sources);
         let replay = with_expressions(now.clone());
         assert_eq!(
             replay.semantic_profile,
@@ -13122,7 +13182,8 @@ user-definitions
             profile_id_for(plan_limits(limits, &widths), &widths)?
         );
         let fresh = fixture.prepare();
-        assert_eq!(
+        assert_eq!(fresh.sweep_id, profile_id_for(plan_limits(limits, go), go)?);
+        assert_ne!(
             fresh.sweep_id,
             profile_id_for(plan_limits(limits, &objects), &objects)?
         );
@@ -13423,8 +13484,8 @@ user-definitions
             default.sweep_id,
             profile_id_for(
                 limits,
-                &with_slot_types(with_tail_jumps(with_arm_operands(with_expressions(
-                    key.clone()
+                &with_go_inputs(with_slot_types(with_tail_jumps(with_arm_operands(
+                    with_expressions(key.clone())
                 ))))
             )?
         );
@@ -13580,10 +13641,12 @@ user-definitions
         );
         let listed = detached_semantic_keys(profile(v191)).collect::<Vec<_>>();
         assert_eq!(listed[0], newest);
+        assert_eq!(listed[0], with_go_inputs(listed[1].clone()));
+        let listed = &listed[1..];
         assert_eq!(listed[0], with_named_objects(listed[1].clone()));
         assert_eq!(
             listed[1].semantic_profile,
-            newest.semantic_profile & !(1 << 115)
+            listed[0].semantic_profile & !(1 << 115)
         );
         assert_eq!(
             listed[2].semantic_profile,
@@ -13667,7 +13730,10 @@ user-definitions
         assert_eq!(locals.callee_sources, owned.callee_sources);
         assert_eq!(
             fresh.semantic_profile,
-            locals.semantic_profile | (1 << 115) | semantic_profiles::CALL_POINTERS_PROFILE_OFFSET
+            locals.semantic_profile
+                | (1 << 115)
+                | (1 << 116)
+                | semantic_profiles::CALL_POINTERS_PROFILE_OFFSET
         );
         assert_ne!(fresh.callee_sources, locals.callee_sources);
         assert_ne!(fresh.callee_sources, tailed.callee_sources);
@@ -13679,6 +13745,8 @@ user-definitions
         // All older keys keep their exact semantic profiles.
         let listed: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
         assert_eq!(listed[0], fresh);
+        assert_eq!(listed[0], with_go_inputs(listed[1].clone()));
+        let listed = &listed[1..];
         let pointers = with_call_pointers(locals.clone());
         assert_eq!(listed[1], pointers);
         assert_eq!(listed[2], locals);
@@ -13704,7 +13772,7 @@ user-definitions
         // No key has another discovery marker than that of v125 (the keys
         // of plans made before v125 have none).
         assert_eq!(fresh.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
-        for key in &listed {
+        for key in listed {
             assert!(
                 key.discovery.is_none() || key.discovery.as_deref() == Some(STUB_PADDING_DISCOVERY)
             );
@@ -13721,7 +13789,7 @@ user-definitions
             let key = newest_key(profile(other));
             let current = current_rendering(key.clone());
             assert_eq!(current.discovery, key.discovery, "{other}");
-            let newer = (3 << 114)
+            let newer = (7 << 114)
                 | (7 << 120)
                 | semantic_profiles::X64_LOCAL_TYPE_OFFSETS
                 | semantic_profiles::CALL_POINTERS_PROFILE_OFFSET;
