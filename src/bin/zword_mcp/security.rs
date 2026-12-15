@@ -725,7 +725,11 @@ impl CorsPolicy {
         } else if self.origins.is_empty() {
             Some(Vec::new())
         } else {
-            let mut origins = self.origins.clone();
+            let mut origins: Vec<String> = self
+                .origins
+                .iter()
+                .map(|origin| normalize_rmcp_origin(origin))
+                .collect();
             let port = bound.port();
             origins.push(format!("http://localhost:{port}"));
             match bound.ip() {
@@ -826,10 +830,12 @@ fn validate_cors_origin(entry: &str) -> Result<()> {
         bail!("--cors origin {entry:?} must use http:// or https://");
     }
     if authority.is_empty()
-        || authority.contains(['/', '?', '#'])
+        || authority.contains(['/', '?', '#', '@'])
         || entry.chars().any(|c| c.is_whitespace() || c.is_control())
     {
-        bail!("--cors origin {entry:?} must not contain a path, query, fragment, or whitespace");
+        bail!(
+            "--cors origin {entry:?} must not contain userinfo, a path, query, fragment, or whitespace"
+        );
     }
     let Some((host, port)) = split_origin_authority(authority) else {
         bail!("--cors origin {entry:?} has an invalid host or port");
@@ -839,13 +845,25 @@ fn validate_cors_origin(entry: &str) -> Result<()> {
     }
     if let Some(port) = port
         && port != "*"
-        && (port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()))
     {
-        bail!("--cors origin {entry:?} has an invalid port {port:?}");
+        let parsed = port
+            .parse::<u16>()
+            .with_context(|| format!("--cors origin {entry:?} has an invalid port {port:?}"))?;
+        ensure!(parsed != 0, "--cors origin {entry:?} has an invalid port {port:?}");
     }
     HeaderValue::from_str(entry)
         .with_context(|| format!("--cors origin {entry:?} is not a valid HTTP header value"))?;
     Ok(())
+}
+
+fn normalize_rmcp_origin(origin: &str) -> String {
+    if let Some((scheme, authority)) = origin.split_once("://")
+        && let Some((_, None)) = split_origin_authority(authority)
+        && let Some(port) = effective_port(scheme, None)
+    {
+        return format!("{scheme}://{authority}:{port}");
+    }
+    origin.to_owned()
 }
 
 fn split_origin_authority(authority: &str) -> Option<(&str, Option<&str>)> {
@@ -1156,6 +1174,12 @@ async fn guard_with_timeout(
             return response;
         }
     };
+    let attach_error_cors = |mut response: Response| {
+        if let Some(allow_origin) = &cors_origin {
+            attach_cors_headers(&mut response, allow_origin, false);
+        }
+        response
+    };
     let declared = declared_body_bytes(request.headers());
     let framed = has_body_framing(request.headers());
     // The declared length is checked before the body is dispatched, so a
@@ -1172,7 +1196,7 @@ async fn guard_with_timeout(
             axum::body::to_bytes(body, OVER_CAP_DRAIN_BYTES),
         )
         .await;
-        return body_too_large(Some(declared), body_limit);
+        return attach_error_cors(body_too_large(Some(declared), body_limit));
     }
     // Reserve this body's share of the server's buffering budget before it
     // is read, and hold it while the service handles the request, so the
@@ -1196,14 +1220,16 @@ async fn guard_with_timeout(
     let bytes =
         match tokio::time::timeout(body_timeout, axum::body::to_bytes(body, body_limit)).await {
             Ok(Ok(bytes)) => bytes,
-            Ok(Err(_)) => return body_too_large(None, body_limit),
+            Ok(Err(_)) => return attach_error_cors(body_too_large(None, body_limit)),
             Err(_) => {
-                return (
-                    StatusCode::REQUEST_TIMEOUT,
-                    [(header::CONNECTION, "close")],
-                    "the request body did not arrive in time",
-                )
-                    .into_response();
+                return attach_error_cors(
+                    (
+                        StatusCode::REQUEST_TIMEOUT,
+                        [(header::CONNECTION, "close")],
+                        "the request body did not arrive in time",
+                    )
+                        .into_response(),
+                );
             }
         };
     let mut response = next
@@ -2006,12 +2032,18 @@ mod tests {
         );
         assert!(explicit.allow_origin_header("http://localhost:5173").is_some());
         assert!(explicit.allow_origin_header("http://127.0.0.1:5173").is_none());
+        let rmcp_origins = explicit.rmcp_allowed_origins(bound).unwrap();
+        assert!(rmcp_origins.contains(&"https://app.example.com:443".to_owned()));
+        assert!(rmcp_origins.contains(&"http://localhost:*".to_owned()));
 
         // Invalid entries are rejected.
         assert!(CorsPolicy::resolve(&["".to_owned()], bound).is_err());
         assert!(CorsPolicy::resolve(&["https://app.example.com/path".to_owned()], bound).is_err());
         assert!(CorsPolicy::resolve(&["ftp://app.example.com".to_owned()], bound).is_err());
         assert!(CorsPolicy::resolve(&["http://localhost:abc".to_owned()], bound).is_err());
+        assert!(CorsPolicy::resolve(&["http://localhost:0".to_owned()], bound).is_err());
+        assert!(CorsPolicy::resolve(&["http://localhost:99999".to_owned()], bound).is_err());
+        assert!(CorsPolicy::resolve(&["http://user:pass@localhost:3000".to_owned()], bound).is_err());
 
         // HttpGuard with CorsPolicy allows cross-site requests from allowed CORS origins
         // while still requiring Host and Bearer token.
@@ -2044,6 +2076,73 @@ mod tests {
                 .map(|(s, _)| s),
             Some(StatusCode::FORBIDDEN)
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cors_errors_include_cors_headers_on_413_and_408() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limited = LimitedListener::with_limits(
+            listener,
+            4,
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(2),
+        );
+        let token = "a".repeat(64);
+        let cors = CorsPolicy::resolve(&["auto".to_owned()], address).unwrap();
+        let http_guard = Arc::new(HttpGuard::with_cors(token.clone(), address, cors));
+        let router = axum::Router::new()
+            .route(
+                "/mcp",
+                axum::routing::post(|body: String| async move { body.len().to_string() }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                http_guard,
+                |State(guard): State<Arc<HttpGuard>>, request: Request, next: Next| async move {
+                    super::guard_with_timeout(
+                        guard,
+                        request,
+                        next,
+                        std::time::Duration::from_millis(100),
+                        1024,
+                    )
+                    .await
+                },
+            ));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(limited, router).await;
+        });
+
+        // 413 Payload Too Large (declared Content-Length > limit)
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let req_413 = format!(
+            "POST /mcp HTTP/1.1\r\nHost: {address}\r\nOrigin: http://localhost:5173\r\nSec-Fetch-Site: cross-site\r\nAuthorization: Bearer {token}\r\nContent-Length: 2048\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(req_413.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        let _ = stream.read_to_end(&mut raw).await;
+        let reply = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+        assert!(reply.starts_with("http/1.1 413 "), "{reply}");
+        assert!(reply.contains("access-control-allow-origin: http://localhost:5173"), "{reply}");
+        assert!(reply.contains("vary: origin"), "{reply}");
+
+        // 408 Request Timeout (incomplete body)
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let req_408 = format!(
+            "POST /mcp HTTP/1.1\r\nHost: {address}\r\nOrigin: http://localhost:5173\r\nSec-Fetch-Site: cross-site\r\nAuthorization: Bearer {token}\r\nContent-Length: 100\r\n\r\nhi"
+        );
+        stream.write_all(req_408.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), stream.read_to_end(&mut raw))
+            .await;
+        let reply = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+        assert!(reply.starts_with("http/1.1 408 "), "{reply}");
+        assert!(reply.contains("access-control-allow-origin: http://localhost:5173"), "{reply}");
+        assert!(reply.contains("vary: origin"), "{reply}");
+
+        server.abort();
     }
 
     /// TP-L1: a client that sends its headers a line at a time is cut off at
